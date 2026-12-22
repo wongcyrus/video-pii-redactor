@@ -1,0 +1,2033 @@
+#!/usr/bin/env python3
+"""
+redact_video_pii.py — Zero-cloud, 100% offline Video PII Redactor for Windows 11.
+
+Detects and redacts Personally Identifiable Information (PII) in recorded .mp4
+screen captures using OpenCV scene-change sampling, Tesseract OCR (eng + chi_tra),
+Microsoft Presidio (built-in + custom HK/VTC recognizers), and FFmpeg with
+NVIDIA NVENC hardware acceleration (fallback to libx264).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from pathlib import Path
+from typing import Iterable, Optional
+
+import cv2
+import numpy as np
+import pytesseract
+import typer
+from PIL import Image
+from presidio_analyzer import (
+    AnalyzerEngine,
+    EntityRecognizer,
+    Pattern,
+    PatternRecognizer,
+    RecognizerRegistry,
+    RecognizerResult,
+)
+from presidio_analyzer.nlp_engine import NlpEngineProvider
+from presidio_image_redactor import ImageRedactorEngine  # noqa: F401
+from pydantic import BaseModel, Field
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+
+# Force offline behavior for HuggingFace/spaCy ecosystem if present
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+app = typer.Typer(
+    name="redact-video-pii",
+    help="Zero-cloud offline PII redaction CLI for .mp4 screen recordings.",
+    add_completion=False,
+)
+console = Console()
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Models (Audit Report & Configuration)
+# ---------------------------------------------------------------------------
+
+
+class RedactionMode(str, Enum):
+    BOX = "box"
+
+
+class OcrEngine(str, Enum):
+    RAPIDOCR = "rapidocr"
+    TESSERACT = "tesseract"
+
+
+class RedactionSegment(BaseModel):
+    """A spatially and temporally merged redaction region."""
+
+    x: int = Field(ge=0)
+    y: int = Field(ge=0)
+    w: int = Field(gt=0)
+    h: int = Field(gt=0)
+    t_start: float = Field(ge=0.0)
+    t_end: float = Field(gt=0.0)
+    entity_types: list[str] = Field(default_factory=list)
+
+
+class VideoMetadata(BaseModel):
+    input_file: str
+    output_file: str
+    width: int
+    height: int
+    fps: float
+    duration_sec: float
+    total_frames: int
+    sampled_frames: int
+
+
+class AuditReport(BaseModel):
+    """Privacy-safe JSON audit log (never contains raw PII strings)."""
+
+    generated_at_utc: str
+    mode: RedactionMode
+    encoder: str
+    ocr_languages: str
+    padding_px: int
+    sample_fps: float
+    scene_threshold: float
+    video: VideoMetadata
+    entity_summary: dict[str, int]
+    total_redaction_segments: int
+    segments: list[RedactionSegment]
+
+
+# ---------------------------------------------------------------------------
+# Internal Data Structures
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OcrToken:
+    text: str
+    x: int
+    y: int
+    w: int
+    h: int
+    char_start: int
+    char_end: int
+
+
+@dataclass
+class FrameDetection:
+    x: int
+    y: int
+    w: int
+    h: int
+    entity_type: str
+    score: float
+
+
+@dataclass
+class SampledFrame:
+    frame_idx: int
+    timestamp: float
+    t_end: float
+    image_bgr: np.ndarray
+
+
+# ---------------------------------------------------------------------------
+# Custom Presidio Recognizers (Hong Kong / VTC Academic Portals)
+# ---------------------------------------------------------------------------
+
+# Common Hong Kong & Chinese surnames for Traditional Chinese name heuristics
+_HK_ZH_SURNAMES = frozenset(
+    "陳林黃張李王吳劉蔡楊許鄭謝郭洪邱曾廖賴徐周葉蘇莊江呂何羅高蕭潘朱簡"
+    "鍾彭游詹胡施沈余盧梁趙顏柯翁魏孫戴范方宋鄧杜傅侯曹薛丁卓阮馬董溫"
+    "藍蔣古紀姚連馮歐程湯康姜汪白鄒尤巫鐘黎涂龔嚴韓袁金童陸夏柳邵錢伍"
+    "譚麥霍區莫關容鄺冼岑司徒歐陽諸葛皇甫"
+)
+
+# Common 2-char UI/portal words that should not be flagged as Chinese names
+_ZH_UI_STOPWORDS = frozenset(
+    {
+        "登入",
+        "登出",
+        "設定",
+        "確定",
+        "取消",
+        "系統",
+        "學生",
+        "課程",
+        "時間",
+        "日期",
+        "狀態",
+        "出席",
+        "缺席",
+        "遲到",
+        "早退",
+        "提交",
+        "下載",
+        "上傳",
+        "搜尋",
+        "首頁",
+        "選單",
+        "姓名",
+        "學號",
+        "班別",
+        "導師",
+        "講師",
+        "成績",
+        "備註",
+        "電郵",
+        "電話",
+        "地址",
+        "儲存",
+        "編輯",
+        "刪除",
+        "新增",
+        "關閉",
+        "返回",
+        "下一步",
+        "上一頁",
+        "下一頁",
+        "全選",
+        "香港",
+        "專業",
+        "教育",
+        "學院",
+        "資訊",
+        "科技",
+    }
+)
+
+
+class ChineseFullNameRecognizer(EntityRecognizer):
+    """
+    Heuristic recognizer for 2–4 character Traditional Chinese full names
+    appearing in table rows, headers, or alongside Student IDs / labels.
+    """
+
+    ENTITIES = ["ZH_PERSON"]
+    _ZH_NAME_RE = re.compile(r"(?<![\u4e00-\u9fff])([\u4e00-\u9fff]{2,4})(?![\u4e00-\u9fff])")
+    _STUDENT_ID_RE = re.compile(r"\b(?:2\d{8}|XX\d{6}X)\b")
+    _LABEL_RE = re.compile(
+        r"(?:姓名|學生|導師|講師|Name|Student)\s*[:：]?\s*([\u4e00-\u9fff]{2,4})"
+    )
+    _TABLE_CONTEXT_WORDS = (
+        "student",
+        "name",
+        "attendance",
+        "sid",
+        "id",
+        "姓名",
+        "學生",
+        "學號",
+        "出席",
+        "導師",
+        "班別",
+    )
+
+    def __init__(self) -> None:
+        super().__init__(
+            supported_entities=self.ENTITIES,
+            name="ChineseFullNameRecognizer",
+            supported_language="en",
+        )
+
+    def load(self) -> None:
+        pass
+
+    def analyze(self, text: str, entities: list[str], nlp_artifacts=None) -> list[RecognizerResult]:
+        if "ZH_PERSON" not in entities or not text:
+            return []
+
+        results: list[RecognizerResult] = []
+        seen_spans: set[tuple[int, int]] = set()
+
+        has_student_id = bool(self._STUDENT_ID_RE.search(text))
+        lowered = text.lower()
+        has_context = has_student_id or any(w in lowered for w in self._TABLE_CONTEXT_WORDS)
+
+        # 1. Explicit label match (e.g., "姓名: 黃傳賢")
+        for m in self._LABEL_RE.finditer(text):
+            candidate = m.group(1)
+            if candidate in _ZH_UI_STOPWORDS:
+                continue
+            span = (m.start(1), m.end(1))
+            seen_spans.add(span)
+            results.append(
+                RecognizerResult(
+                    entity_type="ZH_PERSON",
+                    start=span[0],
+                    end=span[1],
+                    score=0.90,
+                )
+            )
+
+        # 2. Surname + table/student-ID context heuristic
+        if has_context:
+            for m in self._ZH_NAME_RE.finditer(text):
+                candidate = m.group(1)
+                span = (m.start(1), m.end(1))
+                if span in seen_spans or candidate in _ZH_UI_STOPWORDS:
+                    continue
+                if candidate[0] in _HK_ZH_SURNAMES or candidate[:2] in _HK_ZH_SURNAMES:
+                    score = 0.85 if has_student_id else 0.70
+                    seen_spans.add(span)
+                    results.append(
+                        RecognizerResult(
+                            entity_type="ZH_PERSON",
+                            start=span[0],
+                            end=span[1],
+                            score=score,
+                        )
+                    )
+
+        return results
+
+
+def load_custom_terms(custom_terms_arg: Optional[str]) -> list[str]:
+    """Parse --custom-terms as either a local .txt file path or comma-separated strings."""
+    if not custom_terms_arg:
+        return []
+
+    candidate_path = Path(custom_terms_arg)
+    if candidate_path.is_file():
+        lines = candidate_path.read_text(encoding="utf-8").splitlines()
+        terms = [
+            line.strip()
+            for line in lines
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        return list(dict.fromkeys(terms))
+
+    terms = [t.strip() for t in custom_terms_arg.split(",") if t.strip()]
+    return list(dict.fromkeys(terms))
+
+
+def build_analyzer(
+    custom_terms: list[str],
+    redact_module_codes: bool = False,
+    include_person: bool = True,
+) -> tuple[AnalyzerEngine, list[str]]:
+    """
+    Build a 100% offline Microsoft Presidio AnalyzerEngine with built-in
+    recognizers plus custom Hong Kong / VTC academic portal recognizers.
+    """
+    # Select the best locally installed spaCy English model without downloading
+    import spacy.util
+
+    spacy_model = None
+    for candidate in ("en_core_web_lg", "en_core_web_md", "en_core_web_sm"):
+        if spacy.util.is_package(candidate):
+            spacy_model = candidate
+            break
+
+    if spacy_model is None:
+        raise RuntimeError(
+            "No local spaCy English model found. Install one offline before running:\n"
+            "  python -m spacy download en_core_web_sm"
+        )
+
+    nlp_config = {
+        "nlp_engine_name": "spacy",
+        "models": [{"lang_code": "en", "model_name": spacy_model}],
+    }
+    nlp_engine = NlpEngineProvider(nlp_configuration=nlp_config).create_engine()
+
+    registry = RecognizerRegistry()
+    registry.load_predefined_recognizers(nlp_engine=nlp_engine)
+
+    # 1. VTC Student IDs (9-digit numbers starting with 2, or masked XXddddddX)
+    vtc_patterns = [
+        Pattern(name="vtc_student_id", regex=r"\b2\d{8}\b", score=0.85),
+        Pattern(name="vtc_masked_student_id", regex=r"\bXX\d{6}X\b", score=0.85),
+    ]
+    registry.add_recognizer(
+        PatternRecognizer(
+            supported_entity="VTC_STUDENT_ID",
+            patterns=vtc_patterns,
+            context=["student", "id", "sid", "attendance", "vtc", "hkiit", "學號", "學生"],
+            supported_language="en",
+        )
+    )
+
+    # 1b. Hong Kong / Cantonese Romanized Student Names (e.g. AU Chun Kin, LIANG YAODONG)
+    hk_romanized_surnames = (
+        "AU|CHAN|CHEN|CHENG|CHEUNG|CHIU|CHOI|CHOW|CHOY|CHU|CHUNG|FONG|FUN|FUNG|"
+        "HO|HONG|HUI|IP|KO|KONG|KOO|KWOK|LAI|LAM|LAU|LAW|LEE|LEUNG|LI|LIANG|LO|LUI|"
+        "MA|MAK|MOK|NG|NGAN|PANG|POON|SHEN|SHER|SHUM|SIU|SO|SZETO|TAM|TANG|TONG|"
+        "TSANG|TSUI|WAN|WONG|WU|XIE|YEUNG|YIM|YIP|YU|YUEN|ZHOU|ZHANG|WANG|LIU|"
+        "YANG|HUANG|ZHAO|XU|SUN|ZHU|GAO|LIN|GUO|LUO"
+    )
+    hk_name_patterns = [
+        Pattern(
+            name="hk_romanized_name_title",
+            regex=rf"\b(?:{hk_romanized_surnames})\s+[A-Z][a-z]{{1,12}}(?:\s+[A-Z][a-z]{{1,12}})?\b",
+            score=0.85,
+        ),
+        Pattern(
+            name="hk_romanized_name_caps",
+            regex=rf"\b(?:{hk_romanized_surnames})\s+[A-Z]{{2,12}}(?:\s+[A-Z]{{2,12}})?\b",
+            score=0.85,
+        ),
+    ]
+    registry.add_recognizer(
+        PatternRecognizer(
+            supported_entity="HK_ROMANIZED_NAME",
+            patterns=hk_name_patterns,
+            supported_language="en",
+        )
+    )
+
+    target_entities = [
+        "EMAIL_ADDRESS",
+        "PHONE_NUMBER",
+        "URL",
+        "VTC_STUDENT_ID",
+        "ZH_PERSON",
+        "HK_ROMANIZED_NAME",
+    ]
+    if include_person:
+        target_entities.insert(0, "PERSON")
+
+    # 2. Optional VTC module/class codes
+    if redact_module_codes:
+        module_patterns = [
+            Pattern(
+                name="vtc_module_code",
+                regex=r"\b(?:IT|SE|CS|AI|DS|CY|HD|EN|BA|GE)\d{4,5}[A-Z]?\b",
+                score=0.80,
+            ),
+            Pattern(
+                name="vtc_class_code",
+                regex=r"\b(?:IT|SE|CS|AI|DS|CY|HD)\d{2,4}-[1-9][A-Z]?\b",
+                score=0.80,
+            ),
+        ]
+        registry.add_recognizer(
+            PatternRecognizer(
+                supported_entity="VTC_MODULE_CODE",
+                patterns=module_patterns,
+                supported_language="en",
+            )
+        )
+        target_entities.append("VTC_MODULE_CODE")
+
+    # 3. Traditional Chinese Full Names
+    registry.add_recognizer(ChineseFullNameRecognizer())
+
+    # 4. Custom Terms / Blocklist (names, usernames, portal names, file paths)
+    if custom_terms:
+        custom_patterns: list[Pattern] = []
+        for idx, term in enumerate(custom_terms):
+            escaped = re.escape(term)
+            prefix = r"\b" if term[0].isalnum() and term[0].isascii() else ""
+            suffix = r"\b" if term[-1].isalnum() and term[-1].isascii() else ""
+            custom_patterns.append(
+                Pattern(
+                    name=f"custom_term_{idx}",
+                    regex=f"(?i){prefix}{escaped}{suffix}",
+                    score=0.95,
+                )
+            )
+        registry.add_recognizer(
+            PatternRecognizer(
+                supported_entity="CUSTOM_TERM",
+                patterns=custom_patterns,
+                supported_language="en",
+            )
+        )
+        target_entities.append("CUSTOM_TERM")
+
+    analyzer = AnalyzerEngine(
+        nlp_engine=nlp_engine,
+        registry=registry,
+        supported_languages=["en"],
+    )
+    return analyzer, target_entities
+
+
+# ---------------------------------------------------------------------------
+# Tesseract OCR Setup & Line-Aware Bounding Box Extraction
+# ---------------------------------------------------------------------------
+
+
+def configure_tesseract() -> str:
+    """Locate Tesseract on Windows 11 and determine available OCR languages."""
+    tesseract_exe = shutil.which("tesseract")
+    if not tesseract_exe:
+        common_paths = [
+            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+        ]
+        for path in common_paths:
+            if Path(path).is_file():
+                tesseract_exe = path
+                break
+
+    if not tesseract_exe:
+        raise RuntimeError(
+            "Tesseract OCR executable not found. Install Tesseract for Windows and "
+            "ensure it is in PATH or C:\\Program Files\\Tesseract-OCR\\tesseract.exe."
+        )
+
+    pytesseract.pytesseract.tesseract_cmd = tesseract_exe
+
+    available_langs = set(pytesseract.get_languages(config=""))
+    if "eng" in available_langs and "chi_tra" in available_langs:
+        return "eng+chi_tra"
+    if "eng" in available_langs:
+        console.print(
+            "[yellow]Warning:[/yellow] Tesseract 'chi_tra' traineddata not found. "
+            "Running with 'eng' only (Traditional Chinese OCR disabled)."
+        )
+        return "eng"
+
+    raise RuntimeError("Tesseract 'eng' language data is missing.")
+
+
+def _is_cjk_char(ch: str) -> bool:
+    return "\u4e00" <= ch <= "\u9fff"
+
+
+_rapidocr_local = threading.local()
+_cuda_dlls_configured = False
+
+
+def _configure_cuda_dll_paths() -> None:
+    """
+    On Windows, prepend pip-installed NVIDIA cuDNN/cuBLAS/cuFFT/cuRTC bin folders
+    and system CUDA Toolkit bin folders to PATH so onnxruntime-gpu finds its DLLs.
+    """
+    global _cuda_dlls_configured
+    if _cuda_dlls_configured or os.name != "nt":
+        _cuda_dlls_configured = True
+        return
+    _cuda_dlls_configured = True
+
+    candidate_dirs: list[Path] = []
+    # 1. pip-installed nvidia-*-cu12 / cu13 packages in the active environment
+    import sys
+
+    site_pkg = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+    if site_pkg.is_dir():
+        for pkg_dir in site_pkg.iterdir():
+            for sub in ("bin", r"bin\x86_64", r"bin\x64"):
+                bin_dir = pkg_dir / sub
+                if bin_dir.is_dir():
+                    candidate_dirs.append(bin_dir)
+
+    # 2. System NVIDIA CUDA Toolkit installations (newest first)
+    cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+    if cuda_root.is_dir():
+        for ver_dir in sorted(cuda_root.glob("v*"), reverse=True):
+            for sub in ("bin", r"bin\x64"):
+                bin_dir = ver_dir / sub
+                if bin_dir.is_dir():
+                    candidate_dirs.append(bin_dir)
+
+    existing_path = os.environ.get("PATH", "")
+    additions: list[str] = []
+    for d in candidate_dirs:
+        d_str = str(d)
+        if d_str not in existing_path:
+            additions.append(d_str)
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(d_str)
+                except OSError:
+                    pass
+    if additions:
+        os.environ["PATH"] = os.pathsep.join(additions) + os.pathsep + existing_path
+
+
+def probe_rapidocr_cuda() -> bool:
+    """
+    Return True if onnxruntime CUDAExecutionProvider is available and works on
+    the current GPU; otherwise return False so CPU fallback is used cleanly.
+    """
+    _configure_cuda_dll_paths()
+    try:
+        import onnxruntime as ort
+
+        ort.set_default_logger_severity(3)
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            return False
+        from rapidocr_onnxruntime import RapidOCR
+
+        test_ocr = RapidOCR(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
+        # Verify the detection session actually kept CUDAExecutionProvider
+        det_session = getattr(getattr(test_ocr, "text_det", None), "infer", None)
+        ort_sess = getattr(det_session, "session", None)
+        if ort_sess is not None and "CUDAExecutionProvider" not in ort_sess.get_providers():
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _get_rapidocr(use_cuda: bool = False):
+    """Return a per-thread RapidOCR instance for thread-safe parallel inference."""
+    if use_cuda:
+        _configure_cuda_dll_paths()
+    inst = getattr(_rapidocr_local, "engine", None)
+    inst_cuda = getattr(_rapidocr_local, "use_cuda", None)
+    if inst is None or inst_cuda != use_cuda:
+        if use_cuda:
+            try:
+                import onnxruntime as ort
+
+                ort.set_default_logger_severity(3)
+            except Exception:
+                pass
+        from rapidocr_onnxruntime import RapidOCR
+
+        inst = RapidOCR(
+            det_use_cuda=use_cuda,
+            cls_use_cuda=use_cuda,
+            rec_use_cuda=use_cuda,
+        )
+        _rapidocr_local.engine = inst
+        _rapidocr_local.use_cuda = use_cuda
+    return inst
+
+
+def extract_ocr_lines_rapidocr(
+    frame_bgr: np.ndarray,
+    min_score: float = 0.5,
+    ocr_scale: float = 1.0,
+    use_cuda: bool = False,
+) -> list[tuple[str, list[OcrToken]]]:
+    """
+    Run local RapidOCR (PaddleOCR ONNX) on a BGR frame and group detected boxes
+    by visual row so table columns share line context for Presidio recognizers.
+    """
+    if ocr_scale > 1.0:
+        scaled_bgr = cv2.resize(
+            frame_bgr, None, fx=ocr_scale, fy=ocr_scale, interpolation=cv2.INTER_CUBIC
+        )
+    else:
+        scaled_bgr = frame_bgr
+
+    ocr = _get_rapidocr(use_cuda=use_cuda)
+    raw_res, _ = ocr(scaled_bgr)
+    if not raw_res:
+        return []
+
+    inv_scale = 1.0 / max(ocr_scale, 1.0)
+    items: list[tuple[str, int, int, int, int, float]] = []
+    for box, text, conf in raw_res:
+        txt = (text or "").strip()
+        if not txt or float(conf) < min_score:
+            continue
+        xs = [p[0] for p in box]
+        ys = [p[1] for p in box]
+        x1 = int(round(min(xs) * inv_scale))
+        y1 = int(round(min(ys) * inv_scale))
+        x2 = int(round(max(xs) * inv_scale))
+        y2 = int(round(max(ys) * inv_scale))
+        w = max(1, x2 - x1)
+        h = max(1, y2 - y1)
+        items.append((txt, x1, y1, w, h, y1 + h * 0.5))
+
+    if not items:
+        return []
+
+    # Group boxes into visual rows by y-center proximity, then sort left-to-right
+    items.sort(key=lambda it: (it[5], it[1]))
+    rows: list[list[tuple[str, int, int, int, int, float]]] = []
+    for it in items:
+        if not rows:
+            rows.append([it])
+            continue
+        last_row = rows[-1]
+        row_y = sum(r[5] for r in last_row) / len(last_row)
+        row_h = max(r[4] for r in last_row)
+        if abs(it[5] - row_y) <= max(10.0, row_h * 0.65):
+            last_row.append(it)
+        else:
+            rows.append([it])
+
+    reconstructed: list[tuple[str, list[OcrToken]]] = []
+    for row in rows:
+        row.sort(key=lambda it: it[1])
+        buf: list[str] = []
+        tokens: list[OcrToken] = []
+        cursor = 0
+        prev_was_cjk = False
+
+        for text, x, y, w, h, _ in row:
+            curr_starts_cjk = _is_cjk_char(text[0])
+            if buf and not (prev_was_cjk and curr_starts_cjk):
+                buf.append(" ")
+                cursor += 1
+
+            start = cursor
+            buf.append(text)
+            cursor += len(text)
+            end = cursor
+
+            tokens.append(
+                OcrToken(
+                    text=text,
+                    x=x,
+                    y=y,
+                    w=w,
+                    h=h,
+                    char_start=start,
+                    char_end=end,
+                )
+            )
+            prev_was_cjk = _is_cjk_char(text[-1])
+
+        line_str = "".join(buf)
+        if line_str.strip():
+            reconstructed.append((line_str, tokens))
+
+    return reconstructed
+
+
+def extract_ocr_lines(
+    frame_bgr: np.ndarray,
+    ocr_lang: str,
+    min_conf: int = 30,
+    ocr_scale: float = 2.0,
+    ocr_engine: OcrEngine = OcrEngine.RAPIDOCR,
+    use_cuda: bool = False,
+) -> list[tuple[str, list[OcrToken]]]:
+    """
+    Run local OCR (RapidOCR or Tesseract) on a BGR frame and group tokens by visual line.
+    Adjacent CJK tokens are joined without spaces so Chinese names remain contiguous.
+    """
+    if ocr_engine == OcrEngine.RAPIDOCR:
+        return extract_ocr_lines_rapidocr(
+            frame_bgr, ocr_scale=ocr_scale, use_cuda=use_cuda
+        )
+    if ocr_scale > 1.0:
+        scaled_bgr = cv2.resize(
+            frame_bgr, None, fx=ocr_scale, fy=ocr_scale, interpolation=cv2.INTER_CUBIC
+        )
+    else:
+        scaled_bgr = frame_bgr
+    frame_rgb = cv2.cvtColor(scaled_bgr, cv2.COLOR_BGR2RGB)
+    pil_img = Image.fromarray(frame_rgb)
+
+    data = pytesseract.image_to_data(
+        pil_img,
+        lang=ocr_lang,
+        config="--psm 6",
+        output_type=pytesseract.Output.DICT,
+    )
+
+    lines_map: dict[tuple[int, int, int], list[tuple[str, int, int, int, int]]] = {}
+    n_items = len(data["text"])
+
+    for i in range(n_items):
+        raw_text = (data["text"][i] or "").strip()
+        if not raw_text:
+            continue
+        try:
+            conf = int(float(data["conf"][i]))
+        except (ValueError, TypeError):
+            conf = -1
+        if conf < min_conf:
+            continue
+
+        key = (
+            int(data["block_num"][i]),
+            int(data["par_num"][i]),
+            int(data["line_num"][i]),
+        )
+        inv_scale = 1.0 / max(ocr_scale, 1.0)
+        lines_map.setdefault(key, []).append(
+            (
+                raw_text,
+                int(round(int(data["left"][i]) * inv_scale)),
+                int(round(int(data["top"][i]) * inv_scale)),
+                int(round(int(data["width"][i]) * inv_scale)),
+                int(round(int(data["height"][i]) * inv_scale)),
+            )
+        )
+
+    reconstructed: list[tuple[str, list[OcrToken]]] = []
+    for words in lines_map.values():
+        buf: list[str] = []
+        tokens: list[OcrToken] = []
+        cursor = 0
+        prev_was_cjk = False
+
+        for text, x, y, w, h in words:
+            curr_starts_cjk = _is_cjk_char(text[0])
+            if buf and not (prev_was_cjk and curr_starts_cjk):
+                buf.append(" ")
+                cursor += 1
+
+            start = cursor
+            buf.append(text)
+            cursor += len(text)
+            end = cursor
+
+            tokens.append(
+                OcrToken(
+                    text=text,
+                    x=x,
+                    y=y,
+                    w=w,
+                    h=h,
+                    char_start=start,
+                    char_end=end,
+                )
+            )
+            prev_was_cjk = _is_cjk_char(text[-1])
+
+        line_str = "".join(buf)
+        if line_str.strip():
+            reconstructed.append((line_str, tokens))
+
+    return reconstructed
+
+
+def _analyze_ocr_lines(
+    ocr_lines: list[tuple[str, list[OcrToken]]],
+    width: int,
+    height: int,
+    analyzer: AnalyzerEngine,
+    entities: list[str],
+    padding_px: int,
+    min_score: float,
+) -> list[FrameDetection]:
+    """Run Presidio entity analysis on extracted OCR lines and build padded boxes."""
+    detections: list[FrameDetection] = []
+
+    for line_text, tokens in ocr_lines:
+        results = analyzer.analyze(
+            text=line_text,
+            language="en",
+            entities=entities,
+            score_threshold=min_score,
+        )
+        for res in results:
+            overlapping = [
+                tok
+                for tok in tokens
+                if tok.char_end > res.start and tok.char_start < res.end
+            ]
+            if not overlapping:
+                continue
+
+            raw_x1 = min(t.x for t in overlapping)
+            raw_y1 = min(t.y for t in overlapping)
+            raw_x2 = max(t.x + t.w for t in overlapping)
+            raw_y2 = max(t.y + t.h for t in overlapping)
+            raw_w = raw_x2 - raw_x1
+            raw_h = raw_y2 - raw_y1
+
+            # Filter out tiny OCR icon/border noise
+            if raw_w < 14 or raw_h < 8:
+                continue
+
+            # Filter out implausible NER PERSON false positives (single-char noise or wide UI bars)
+            if res.entity_type == "PERSON":
+                matched_text = line_text[res.start : res.end].strip()
+                if (
+                    len(matched_text) < 3
+                    or len(matched_text) > 60
+                    or raw_w > 500
+                    or not any(ch.isalpha() for ch in matched_text)
+                ):
+                    continue
+
+            x1 = max(0, raw_x1 - padding_px)
+            y1 = max(0, raw_y1 - padding_px)
+            x2 = min(width, raw_x2 + padding_px)
+            y2 = min(height, raw_y2 + padding_px)
+
+            if x2 > x1 and y2 > y1:
+                detections.append(
+                    FrameDetection(
+                        x=x1,
+                        y=y1,
+                        w=x2 - x1,
+                        h=y2 - y1,
+                        entity_type=res.entity_type,
+                        score=float(res.score),
+                    )
+                )
+
+    return detections
+
+
+def detect_pii_in_frame(
+    frame_bgr: np.ndarray,
+    analyzer: AnalyzerEngine,
+    entities: list[str],
+    ocr_lang: str,
+    padding_px: int,
+    min_score: float,
+    ocr_scale: float = 1.0,
+    ocr_engine: OcrEngine = OcrEngine.RAPIDOCR,
+    use_cuda: bool = False,
+) -> list[FrameDetection]:
+    """Detect PII entities in a single frame and return padded bounding boxes."""
+    height, width = frame_bgr.shape[:2]
+    ocr_lines = extract_ocr_lines(
+        frame_bgr,
+        ocr_lang=ocr_lang,
+        ocr_scale=ocr_scale,
+        ocr_engine=ocr_engine,
+        use_cuda=use_cuda,
+    )
+    return _analyze_ocr_lines(
+        ocr_lines=ocr_lines,
+        width=width,
+        height=height,
+        analyzer=analyzer,
+        entities=entities,
+        padding_px=padding_px,
+        min_score=min_score,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Scene-Change & Keyframe Sampling (OpenCV)
+# ---------------------------------------------------------------------------
+
+
+def sample_video_keyframes(
+    video_path: Path,
+    sample_fps: float,
+    scene_threshold: float,
+    scene_cooldown_sec: float = 0.25,
+) -> tuple[list[SampledFrame], VideoMetadata]:
+    """
+    Sequentially scan the video and sample frames at `sample_fps` OR immediately
+    when mean absolute pixel difference exceeds `scene_threshold`.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video file: {video_path}")
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 0:
+        fps = 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    duration_sec = total_frames / fps if total_frames > 0 else 0.0
+
+    sample_interval = 1.0 / max(sample_fps, 0.1)
+    sampled: list[SampledFrame] = []
+
+    prev_small_gray: Optional[np.ndarray] = None
+    last_sampled_gray: Optional[np.ndarray] = None
+    last_sample_t = -1e9
+    frame_idx = 0
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]Scanning frames[/bold cyan]"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total} frames"),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+    ) as progress:
+        task_id = progress.add_task("scan", total=max(total_frames, 1))
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            timestamp = frame_idx / fps
+            small_gray = cv2.cvtColor(
+                cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2GRAY,
+            )
+
+            should_sample = False
+            if frame_idx == 0 or (timestamp - last_sample_t) >= sample_interval:
+                should_sample = True
+            elif (
+                prev_small_gray is not None
+                and (timestamp - last_sample_t) >= scene_cooldown_sec
+            ):
+                diff_prev = float(np.mean(cv2.absdiff(prev_small_gray, small_gray)))
+                diff_last = (
+                    float(np.mean(cv2.absdiff(last_sampled_gray, small_gray)))
+                    if last_sampled_gray is not None
+                    else diff_prev
+                )
+                if diff_prev >= scene_threshold or diff_last >= (scene_threshold * 1.5):
+                    should_sample = True
+
+            if should_sample:
+                sampled.append(
+                    SampledFrame(
+                        frame_idx=frame_idx,
+                        timestamp=timestamp,
+                        t_end=timestamp,  # populated after loop
+                        image_bgr=frame.copy(),
+                    )
+                )
+                last_sample_t = timestamp
+                last_sampled_gray = small_gray
+
+            prev_small_gray = small_gray
+            frame_idx += 1
+            progress.update(task_id, advance=1)
+            now = time.monotonic()
+            if not console.is_terminal and total_frames > 0 and (now - last_log_t) >= 5.0:
+                elapsed = now - start_wall
+                rate = frame_idx / max(elapsed, 0.001)
+                eta_sec = (total_frames - frame_idx) / max(rate, 0.001)
+                console.print(
+                    f"  Progress: {frame_idx}/{total_frames} frames "
+                    f"({frame_idx * 100.0 / total_frames:.1f}%) | "
+                    f"elapsed {_format_duration(elapsed)} | ETA ~{_format_duration(eta_sec)}"
+                )
+                last_log_t = now
+
+    cap.release()
+
+    actual_duration = max(duration_sec, frame_idx / fps)
+    for idx, sf in enumerate(sampled):
+        if idx + 1 < len(sampled):
+            sf.t_end = sampled[idx + 1].timestamp
+        else:
+            sf.t_end = max(actual_duration, sf.timestamp + (1.0 / fps))
+
+    metadata = VideoMetadata(
+        input_file=str(video_path),
+        output_file="",
+        width=width,
+        height=height,
+        fps=round(fps, 4),
+        duration_sec=round(actual_duration, 4),
+        total_frames=frame_idx,
+        sampled_frames=len(sampled),
+    )
+    return sampled, metadata
+
+
+def _format_duration(seconds: float) -> str:
+    """Format a duration in seconds as human-readable Xh Ym Zs."""
+    total = max(0, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes > 0:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def process_video_frames_parallel(
+    video_path: Path,
+    analyzer: AnalyzerEngine,
+    entities: list[str],
+    ocr_lang: str,
+    padding_px: int,
+    min_score: float,
+    sample_fps: float,
+    scene_threshold: float,
+    no_sample: bool,
+    workers: int,
+    preview_frames: bool,
+    preview_dir: Path,
+    checkpoint_path: Optional[Path] = None,
+    resume: bool = True,
+    ocr_scale: float = 1.0,
+    ocr_engine: OcrEngine = OcrEngine.RAPIDOCR,
+    use_cuda: bool = False,
+    scene_cooldown_sec: float = 0.25,
+) -> tuple[list[RedactionSegment], dict[str, int], VideoMetadata]:
+    """
+    Stream frames from `video_path` (all frames when `no_sample=True`, or
+    keyframes when `no_sample=False`), run Tesseract OCR in a bounded
+    multi-threaded pool, and run Presidio analysis on the main thread.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video file: {video_path}")
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 0:
+        fps = 30.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    duration_sec = total_frames / fps if total_frames > 0 else 0.0
+
+    cpu_total = os.cpu_count() or 4
+    auto_tune = workers <= 0
+    if ocr_engine == OcrEngine.RAPIDOCR:
+        max_auto_cap = 2 if use_cuda else min(cpu_total, 8)
+    else:
+        max_auto_cap = cpu_total
+    pool_max = max_auto_cap if auto_tune else workers
+    target_concurrency = (
+        max(2, min(max_auto_cap, max_auto_cap // 2)) if auto_tune else workers
+    )
+
+    if pool_max > 1:
+        # Prevent each Tesseract subprocess from spawning multiple OpenMP threads
+        # and oversubscribing CPU cores when running many workers in parallel.
+        os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
+    sample_interval = 1.0 / max(sample_fps, 0.1)
+    prev_small_gray: Optional[np.ndarray] = None
+    last_sampled_gray: Optional[np.ndarray] = None
+    last_sample_t = -1e9
+    frame_idx = 0
+
+    max_in_flight = max(target_concurrency, 1)
+    in_flight: dict[Future[list[tuple[str, list[OcrToken]]]], tuple[int, float, Optional[np.ndarray]]] = {}
+    per_frame_results: list[tuple[int, float, list[FrameDetection]]] = []
+    entity_counts: dict[str, int] = {}
+
+    # Auto-tuner state (hill-climbing on frames/sec throughput)
+    tune_window_start = time.monotonic()
+    tune_window_done = 0
+    prev_tune_rate: Optional[float] = None
+    tune_dir = 1
+    tune_step = max(1, cpu_total // 8)
+
+    # Static-frame reuse for no_sample mode (skips redundant OCR on unchanged frames)
+    last_ocr_gray: Optional[np.ndarray] = None
+    last_ocr_frame_idx: Optional[int] = None
+    reused_from: list[tuple[int, float, int]] = []
+
+    cached_results: dict[int, tuple[float, list[FrameDetection]]] = {}
+    config_sig = {
+        "input_file": str(video_path.resolve()),
+        "no_sample": no_sample,
+        "sample_fps": sample_fps,
+        "scene_threshold": scene_threshold,
+        "padding_px": padding_px,
+        "min_score": min_score,
+        "ocr_lang": ocr_lang,
+        "ocr_engine": ocr_engine.value,
+        "ocr_scale": ocr_scale,
+        "entities": entities,
+    }
+    ckpt_file = None
+    if checkpoint_path is not None:
+        header_matched = False
+        if resume and checkpoint_path.exists():
+            try:
+                with checkpoint_path.open("r", encoding="utf-8") as fh:
+                    first_line = fh.readline()
+                    if first_line:
+                        first_obj = json.loads(first_line)
+                        if first_obj.get("header") == config_sig:
+                            header_matched = True
+                            for raw_line in fh:
+                                raw_line = raw_line.strip()
+                                if not raw_line:
+                                    continue
+                                try:
+                                    rec = json.loads(raw_line)
+                                    dets = [FrameDetection(**d) for d in rec["detections"]]
+                                    cached_results[int(rec["frame_idx"])] = (float(rec["ts"]), dets)
+                                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                                    # Ignore partially written trailing line from an abrupt stop
+                                    continue
+            except OSError:
+                cached_results.clear()
+                header_matched = False
+
+        if header_matched and cached_results:
+            console.print(
+                f"[green]Resuming from checkpoint:[/green] skipping "
+                f"{len(cached_results)} already-processed frame(s)."
+            )
+            ckpt_file = checkpoint_path.open("a", encoding="utf-8")
+        else:
+            cached_results.clear()
+            checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            ckpt_file = checkpoint_path.open("w", encoding="utf-8")
+            ckpt_file.write(json.dumps({"header": config_sig}) + "\n")
+            ckpt_file.flush()
+
+    def _drain_completed(done_futures: Iterable[Future[list[tuple[str, list[OcrToken]]]]]) -> None:
+        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight
+        for fut in done_futures:
+            f_idx, ts, preview_img = in_flight.pop(fut)
+            ocr_lines = fut.result()
+            detections = _analyze_ocr_lines(
+                ocr_lines=ocr_lines,
+                width=width,
+                height=height,
+                analyzer=analyzer,
+                entities=entities,
+                padding_px=padding_px,
+                min_score=min_score,
+            )
+            if detections and preview_frames and preview_img is not None:
+                save_debug_preview(
+                    frame_bgr=preview_img,
+                    detections=detections,
+                    frame_idx=f_idx,
+                    timestamp=ts,
+                    preview_dir=preview_dir,
+                )
+            per_frame_results.append((f_idx, ts, detections))
+            tune_window_done += 1
+            if ckpt_file is not None:
+                ckpt_file.write(
+                    json.dumps(
+                        {
+                            "frame_idx": f_idx,
+                            "ts": ts,
+                            "detections": [d.__dict__ for d in detections],
+                        }
+                    )
+                    + "\n"
+                )
+                ckpt_file.flush()
+
+        if auto_tune:
+            now_t = time.monotonic()
+            dt = now_t - tune_window_start
+            if dt >= 10.0 and tune_window_done >= 8:
+                curr_rate = tune_window_done / dt
+                if prev_tune_rate is not None and curr_rate < prev_tune_rate * 0.95:
+                    tune_dir = -tune_dir
+                next_c = target_concurrency + (tune_dir * tune_step)
+                if next_c > pool_max:
+                    next_c = pool_max
+                    tune_dir = -1
+                elif next_c < 2:
+                    next_c = 2
+                    tune_dir = 1
+                target_concurrency = next_c
+                max_in_flight = target_concurrency
+                prev_tune_rate = curr_rate
+                tune_window_start = now_t
+                tune_window_done = 0
+
+    label = "Processing all frames" if no_sample else "Scanning & OCR keyframes"
+    start_wall = time.monotonic()
+    last_log_t = start_wall
+    with (
+        ThreadPoolExecutor(max_workers=pool_max) as executor,
+        Progress(
+            SpinnerColumn(),
+            TextColumn(f"[bold magenta]{label}[/bold magenta]"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total} frames"),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            console=console,
+        ) as progress,
+    ):
+        task_id = progress.add_task("process", total=max(total_frames, 1))
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            timestamp = frame_idx / fps
+            if no_sample:
+                small_gray = cv2.cvtColor(
+                    cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
+                if (
+                    last_ocr_gray is not None
+                    and last_ocr_frame_idx is not None
+                    and float(np.mean(cv2.absdiff(last_ocr_gray, small_gray))) < 0.25
+                ):
+                    should_sample = False
+                    reused_from.append((frame_idx, timestamp, last_ocr_frame_idx))
+                else:
+                    should_sample = True
+                    last_ocr_gray = small_gray
+                    last_ocr_frame_idx = frame_idx
+            else:
+                small_gray = cv2.cvtColor(
+                    cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
+                should_sample = False
+                if frame_idx == 0 or (timestamp - last_sample_t) >= sample_interval:
+                    should_sample = True
+                elif (
+                    prev_small_gray is not None
+                    and (timestamp - last_sample_t) >= scene_cooldown_sec
+                ):
+                    diff_prev = float(np.mean(cv2.absdiff(prev_small_gray, small_gray)))
+                    diff_last = (
+                        float(np.mean(cv2.absdiff(last_sampled_gray, small_gray)))
+                        if last_sampled_gray is not None
+                        else diff_prev
+                    )
+                    if diff_prev >= scene_threshold or diff_last >= (scene_threshold * 1.5):
+                        should_sample = True
+
+                if should_sample:
+                    last_sample_t = timestamp
+                    last_sampled_gray = small_gray
+                prev_small_gray = small_gray
+
+            if should_sample:
+                if frame_idx in cached_results:
+                    cached_ts, cached_dets = cached_results[frame_idx]
+                    per_frame_results.append((frame_idx, cached_ts, cached_dets))
+                else:
+                    frame_copy = frame.copy()
+                    fut = executor.submit(
+                        extract_ocr_lines,
+                        frame_copy,
+                        ocr_lang,
+                        30,
+                        ocr_scale,
+                        ocr_engine,
+                        use_cuda,
+                    )
+                    in_flight[fut] = (
+                        frame_idx,
+                        timestamp,
+                        frame_copy if preview_frames else None,
+                    )
+                    if len(in_flight) >= max_in_flight:
+                        done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                        _drain_completed(done)
+
+            frame_idx += 1
+            progress.update(task_id, advance=1)
+            now = time.monotonic()
+            if not console.is_terminal and total_frames > 0 and (now - last_log_t) >= 5.0:
+                elapsed = now - start_wall
+                rate = frame_idx / max(elapsed, 0.001)
+                eta_sec = (total_frames - frame_idx) / max(rate, 0.001)
+                console.print(
+                    f"  Progress: {frame_idx}/{total_frames} frames "
+                    f"({frame_idx * 100.0 / total_frames:.1f}%) | "
+                    f"elapsed {_format_duration(elapsed)} | ETA ~{_format_duration(eta_sec)}"
+                )
+                last_log_t = now
+
+        while in_flight:
+            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            _drain_completed(done)
+
+    if ckpt_file is not None:
+        ckpt_file.close()
+
+    cap.release()
+
+    if reused_from:
+        dets_by_frame = {f_idx: dets for f_idx, _, dets in per_frame_results}
+        for f_idx, ts, src_idx in reused_from:
+            per_frame_results.append((f_idx, ts, dets_by_frame.get(src_idx, [])))
+        console.print(
+            f"Static-frame reuse: skipped redundant OCR on [cyan]{len(reused_from)}[/cyan] unchanged frame(s)."
+        )
+
+    actual_duration = max(duration_sec, frame_idx / fps)
+    per_frame_results.sort(key=lambda item: item[0])
+
+    raw_segments: list[RedactionSegment] = []
+    n_processed = len(per_frame_results)
+    for idx, (f_idx, ts, detections) in enumerate(per_frame_results):
+        if no_sample:
+            t_end = (f_idx + 1) / fps
+        elif idx + 1 < n_processed:
+            t_end = per_frame_results[idx + 1][1]
+        else:
+            t_end = max(actual_duration, ts + (1.0 / fps))
+
+        for det in detections:
+            entity_counts[det.entity_type] = entity_counts.get(det.entity_type, 0) + 1
+            raw_segments.append(
+                RedactionSegment(
+                    x=det.x,
+                    y=det.y,
+                    w=det.w,
+                    h=det.h,
+                    t_start=round(ts, 4),
+                    t_end=round(t_end, 4),
+                    entity_types=[det.entity_type],
+                )
+            )
+
+    metadata = VideoMetadata(
+        input_file=str(video_path),
+        output_file="",
+        width=width,
+        height=height,
+        fps=round(fps, 4),
+        duration_sec=round(actual_duration, 4),
+        total_frames=frame_idx,
+        sampled_frames=n_processed,
+    )
+    return raw_segments, entity_counts, metadata
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Spatial & Temporal Interval Merging
+# ---------------------------------------------------------------------------
+
+
+def _bbox_iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    ax2, ay2 = ax1 + aw, ay1 + ah
+    bx2, by2 = bx1 + bw, by1 + bh
+
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    union = (aw * ah) + (bw * bh) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _boxes_match(
+    a: tuple[int, int, int, int],
+    b: tuple[int, int, int, int],
+    iou_threshold: float = 0.45,
+    center_tol_px: int = 10,
+) -> bool:
+    if _bbox_iou(a, b) >= iou_threshold:
+        return True
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    acx, acy = ax + aw / 2.0, ay + ah / 2.0
+    bcx, bcy = bx + bw / 2.0, by + bh / 2.0
+    if abs(acx - bcx) <= center_tol_px and abs(acy - bcy) <= center_tol_px:
+        w_ratio = min(aw, bw) / max(aw, bw)
+        h_ratio = min(ah, bh) / max(ah, bh)
+        return w_ratio >= 0.75 and h_ratio >= 0.75
+    return False
+
+
+def merge_redaction_intervals(
+    raw_segments: Iterable[RedactionSegment],
+    max_time_gap_sec: float = 0.10,
+    min_duration_sec: float = 0.0,
+) -> list[RedactionSegment]:
+    """
+    Merge overlapping or temporally adjacent bounding boxes with matching spatial
+    footprint to eliminate flicker and reduce FFmpeg filtergraph size.
+    """
+    ordered = sorted(raw_segments, key=lambda s: (s.t_start, s.y, s.x))
+    merged: list[RedactionSegment] = []
+
+    for seg in ordered:
+        matched_idx: Optional[int] = None
+        seg_box = (seg.x, seg.y, seg.w, seg.h)
+
+        # Search backwards among active/recent segments
+        for idx in range(len(merged) - 1, -1, -1):
+            cand = merged[idx]
+            if seg.t_start > cand.t_end + max_time_gap_sec:
+                continue
+            cand_box = (cand.x, cand.y, cand.w, cand.h)
+            if _boxes_match(cand_box, seg_box):
+                matched_idx = idx
+                break
+
+        if matched_idx is None:
+            merged.append(seg)
+        else:
+            existing = merged[matched_idx]
+            nx1 = min(existing.x, seg.x)
+            ny1 = min(existing.y, seg.y)
+            nx2 = max(existing.x + existing.w, seg.x + seg.w)
+            ny2 = max(existing.y + existing.h, seg.y + seg.h)
+            merged_entities = sorted(set(existing.entity_types) | set(seg.entity_types))
+            merged[matched_idx] = RedactionSegment(
+                x=nx1,
+                y=ny1,
+                w=nx2 - nx1,
+                h=ny2 - ny1,
+                t_start=min(existing.t_start, seg.t_start),
+                t_end=max(existing.t_end, seg.t_end),
+                entity_types=merged_entities,
+            )
+
+    if min_duration_sec > 0.0:
+        merged = [s for s in merged if (s.t_end - s.t_start) >= min_duration_sec]
+
+    return merged
+
+
+# ---------------------------------------------------------------------------
+# Debug Preview Frames
+# ---------------------------------------------------------------------------
+
+
+def save_debug_preview(
+    frame_bgr: np.ndarray,
+    detections: list[FrameDetection],
+    frame_idx: int,
+    timestamp: float,
+    preview_dir: Path,
+) -> Path:
+    """Save annotated debug PNG showing redaction boxes and entity labels (no raw PII)."""
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    canvas = frame_bgr.copy()
+
+    for det in detections:
+        x1, y1 = det.x, det.y
+        x2, y2 = det.x + det.w, det.y + det.h
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 0, 255), 2)
+        label = f"{det.entity_type} ({det.score:.2f})"
+        cv2.putText(
+            canvas,
+            label,
+            (x1, max(16, y1 - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (0, 0, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+    out_path = preview_dir / f"frame_{frame_idx:06d}_t{timestamp:.2f}s.png"
+    cv2.imwrite(str(out_path), canvas)
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: FFmpeg Filtergraph Script & NVENC Rendering
+# ---------------------------------------------------------------------------
+
+
+def check_ffmpeg_available() -> str:
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        raise RuntimeError("ffmpeg executable not found in PATH.")
+    return ffmpeg_exe
+
+
+def select_video_encoder(ffmpeg_exe: str) -> str:
+    """Probe h264_nvenc on actual GPU hardware; fall back to libx264 if unavailable."""
+    probe_cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        # Use 256x256 because NVENC rejects smaller test frames (e.g., 128x128)
+        # with "Frame Dimension less than the minimum supported value".
+        "nullsrc=s=256x256:d=0.1",
+        "-c:v",
+        "h264_nvenc",
+        "-f",
+        "null",
+        "-",
+    ]
+    try:
+        res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode == 0:
+            return "h264_nvenc"
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return "libx264"
+
+
+def build_filtergraph_script(
+    segments: list[RedactionSegment],
+    mode: RedactionMode,
+    box_color: str = "#111111",
+) -> str:
+    """
+    Build an FFmpeg -filter_complex_script string for box redaction.
+    Using a script file avoids Windows 8191/32767-char command-line limits.
+    """
+    if not segments:
+        return ""
+
+    parts: list[str] = []
+    in_pad = "[0:v]"
+    for idx, seg in enumerate(segments):
+        out_pad = "[vout]" if idx == len(segments) - 1 else f"[v{idx}]"
+        parts.append(
+            f"{in_pad}drawbox=x={seg.x}:y={seg.y}:w={seg.w}:h={seg.h}:"
+            f"color={box_color}@1.0:t=fill:"
+            f"enable='between(t,{seg.t_start:.3f},{seg.t_end:.3f})'{out_pad}"
+        )
+        in_pad = out_pad
+    return ";\n".join(parts)
+
+
+def select_filter_script_flag(ffmpeg_exe: str) -> str:
+    """
+    FFmpeg 8/9+ replaced '-filter_complex_script' with '-/filter_complex'.
+    Detect which flag this FFmpeg build supports.
+    """
+    try:
+        res = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-h", "long"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if "-filter_complex_script" in res.stdout:
+            return "-filter_complex_script"
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return "-/filter_complex"
+
+
+def render_redacted_video(
+    ffmpeg_exe: str,
+    input_video: Path,
+    output_video: Path,
+    segments: list[RedactionSegment],
+    mode: RedactionMode,
+    encoder: str,
+    box_color: str = "#111111",
+    duration_sec: float = 0.0,
+) -> None:
+    """Execute FFmpeg to render the redacted video while preserving audio and resolution."""
+    output_video.parent.mkdir(parents=True, exist_ok=True)
+
+    encoder_args = (
+        ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"]
+        if encoder == "h264_nvenc"
+        else ["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p"]
+    )
+
+    if not segments:
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-i",
+            str(input_video),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "copy",
+            str(output_video),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"FFmpeg copy failed:\n{res.stderr}")
+        return
+
+    script_content = build_filtergraph_script(segments, mode=mode, box_color=box_color)
+    filter_script_flag = select_filter_script_flag(ffmpeg_exe)
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".ffscript",
+        encoding="utf-8",
+        delete=False,
+    ) as tmp:
+        tmp.write(script_content)
+        script_path = Path(tmp.name)
+
+    try:
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "warning",
+            "-nostats",
+            "-progress",
+            "pipe:1",
+            "-i",
+            str(input_video),
+            filter_script_flag,
+            str(script_path),
+            "-map",
+            "[vout]",
+            "-map",
+            "0:a?",
+            *encoder_args,
+            "-c:a",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(output_video),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        total_ms = max(int(round(duration_sec * 1000.0)), 1)
+        start_wall = time.monotonic()
+        last_log_t = start_wall
+        last_pct = 0.0
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold green]Rendering video (FFmpeg)[/bold green]"),
+            BarColumn(),
+            TextColumn("{task.percentage:>5.1f}%"),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            console=console,
+        ) as progress:
+            task_id = progress.add_task("ffmpeg", total=total_ms)
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if line.startswith("out_time_us="):
+                    try:
+                        out_ms = max(0, int(line.split("=", 1)[1]) // 1000)
+                        progress.update(task_id, completed=min(out_ms, total_ms))
+                        last_pct = min(100.0, out_ms * 100.0 / total_ms)
+                    except ValueError:
+                        pass
+                elif line == "progress=end":
+                    progress.update(task_id, completed=total_ms)
+                    last_pct = 100.0
+
+                now = time.monotonic()
+                if not console.is_terminal and (now - last_log_t) >= 5.0:
+                    elapsed = now - start_wall
+                    eta_sec = (
+                        (elapsed * (100.0 - last_pct) / last_pct)
+                        if last_pct > 0.5
+                        else 0.0
+                    )
+                    eta_str = _format_duration(eta_sec) if last_pct > 0.5 else "..."
+                    console.print(
+                        f"  FFmpeg render: {last_pct:.1f}% | "
+                        f"elapsed {_format_duration(elapsed)} | ETA ~{eta_str}"
+                    )
+                    last_log_t = now
+
+        stderr_text = proc.stderr.read() if proc.stderr is not None else ""
+        retcode = proc.wait()
+        if retcode != 0:
+            raise RuntimeError(f"FFmpeg rendering failed:\n{stderr_text}")
+    finally:
+        script_path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+@app.command()
+def main(
+    input_video: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        help="Path to the input .mp4 screen recording.",
+    ),
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Optional output path (defaults to <name>_redacted.mp4).",
+    ),
+    mode: RedactionMode = typer.Option(
+        RedactionMode.BOX,
+        "--mode",
+        "-m",
+        case_sensitive=False,
+        help="Redaction style: 'box' (solid dark bar).",
+    ),
+    sample_fps: float = typer.Option(
+        2.0,
+        "--sample-fps",
+        min=0.1,
+        max=30.0,
+        help="Baseline frame sampling rate in FPS for OCR.",
+    ),
+    custom_terms: Optional[str] = typer.Option(
+        None,
+        "--custom-terms",
+        help="Comma-separated terms or path to a local .txt blocklist file.",
+    ),
+    preview_frames: bool = typer.Option(
+        False,
+        "--preview-frames",
+        help="Save annotated debug PNGs of detected PII frames into ./debug_redactions/.",
+    ),
+    scene_threshold: float = typer.Option(
+        12.0,
+        "--scene-threshold",
+        min=1.0,
+        max=100.0,
+        help="Mean pixel-diff threshold (0-255) to trigger immediate scene-change OCR.",
+    ),
+    padding: int = typer.Option(
+        6,
+        "--padding",
+        min=0,
+        max=50,
+        help="Pixel padding added to all sides of detected PII bounding boxes.",
+    ),
+    min_score: float = typer.Option(
+        0.4,
+        "--min-score",
+        min=0.0,
+        max=1.0,
+        help="Minimum Presidio confidence score (0.0-1.0).",
+    ),
+    redact_module_codes: bool = typer.Option(
+        False,
+        "--redact-module-codes",
+        help="Also redact VTC/HKIIT module & class codes (e.g., IT114105, SE3102).",
+    ),
+    box_color: str = typer.Option(
+        "#111111",
+        "--box-color",
+        help="Hex color for solid redaction bars when --mode box is used.",
+    ),
+    no_sample: bool = typer.Option(
+        True,
+        "--no-sample/--sample",
+        help="Process every frame by default; pass --sample to enable keyframe sampling.",
+    ),
+    workers: int = typer.Option(
+        0,
+        "--workers",
+        "-w",
+        min=0,
+        max=64,
+        help="Parallel OCR workers (0 = auto-tune based on CPU & throughput).",
+    ),
+    resume: bool = typer.Option(
+        True,
+        "--resume/--no-resume",
+        help="Resume from checkpoint if a previous run was interrupted.",
+    ),
+    no_person: bool = typer.Option(
+        False,
+        "--no-person",
+        help="Disable English NER PERSON detection (reduces false positives on UI text).",
+    ),
+    ocr_engine: OcrEngine = typer.Option(
+        OcrEngine.RAPIDOCR,
+        "--ocr-engine",
+        case_sensitive=False,
+        help="OCR engine: 'rapidocr' (PaddleOCR ONNX, best for UI tables) or 'tesseract'.",
+    ),
+    ocr_scale: Optional[float] = typer.Option(
+        None,
+        "--ocr-scale",
+        min=1.0,
+        max=4.0,
+        help="Upscale factor before OCR (defaults to 1.0 for rapidocr, 2.0 for tesseract).",
+    ),
+    use_gpu: bool = typer.Option(
+        True,
+        "--gpu/--no-gpu",
+        help="Auto-use NVIDIA GPU (CUDA OCR + NVENC) if available; pass --no-gpu for CPU-only.",
+    ),
+    segments_json: Optional[Path] = typer.Option(
+        None,
+        "--segments-json",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        readable=True,
+        help="Skip OCR/Presidio and render directly from a masking JSON file (report or segment list).",
+    ),
+) -> None:
+    """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
+    output_video = output or input_video.with_name(f"{input_video.stem}_redacted.mp4")
+    report_path = input_video.with_name(f"{input_video.stem}_redaction_report.json")
+
+    console.print(f"[bold]Input:[/bold]  {input_video}")
+    console.print(f"[bold]Output:[/bold] {output_video}")
+
+    # 1. Initialize offline dependencies
+    ffmpeg_exe = check_ffmpeg_available()
+    encoder = select_video_encoder(ffmpeg_exe) if use_gpu else "libx264"
+    console.print(f"[bold]Encoder:[/bold] {encoder}")
+
+    checkpoint_path: Optional[Path] = None
+    if segments_json is not None:
+        console.print(f"[bold]Masking JSON:[/bold] {segments_json} (skipping OCR/Presidio)")
+        payload = json.loads(segments_json.read_text(encoding="utf-8"))
+        raw_items = payload["segments"] if isinstance(payload, dict) and "segments" in payload else payload
+        if not isinstance(raw_items, list):
+            raise typer.BadParameter(
+                "segments-json must be a JSON list of segments or a report dict with 'segments'."
+            )
+        merged_segments = [RedactionSegment.model_validate(item) for item in raw_items]
+        entity_counts: dict[str, int] = {}
+        for seg in merged_segments:
+            for ent in (seg.entity_types or ["MANUAL"]):
+                entity_counts[ent] = entity_counts.get(ent, 0) + 1
+
+        cap = cv2.VideoCapture(str(input_video))
+        if not cap.isOpened():
+            raise RuntimeError(f"Failed to open video file: {input_video}")
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0) or 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+        duration_sec = total_frames / fps if total_frames > 0 else 0.0
+        metadata = VideoMetadata(
+            input_file=str(input_video),
+            output_file=str(output_video),
+            width=width,
+            height=height,
+            fps=round(fps, 4),
+            duration_sec=round(duration_sec, 4),
+            total_frames=total_frames,
+            sampled_frames=0,
+        )
+        ocr_lang = "manual-json"
+        console.print(f"Loaded [green]{len(merged_segments)}[/green] redaction segment(s) from JSON.")
+    else:
+        rapidocr_cuda = False
+        if ocr_engine == OcrEngine.TESSERACT:
+            ocr_lang = configure_tesseract()
+            console.print(f"[bold]OCR Engine:[/bold] tesseract ({ocr_lang})")
+        else:
+            ocr_lang = "ch+en"
+            rapidocr_cuda = probe_rapidocr_cuda() if use_gpu else False
+            accel_label = "GPU CUDA" if rapidocr_cuda else "CPU"
+            console.print(f"[bold]OCR Engine:[/bold] rapidocr ({ocr_lang}, {accel_label})")
+
+        effective_ocr_scale = (
+            ocr_scale
+            if ocr_scale is not None
+            else (1.0 if ocr_engine == OcrEngine.RAPIDOCR else 2.0)
+        )
+
+        terms = load_custom_terms(custom_terms)
+        if terms:
+            console.print(f"[bold]Custom Terms Loaded:[/bold] {len(terms)} term(s)")
+
+        analyzer, target_entities = build_analyzer(
+            custom_terms=terms,
+            redact_module_codes=redact_module_codes,
+            include_person=not no_person,
+        )
+
+        cpu_total = os.cpu_count() or 4
+        if ocr_engine == OcrEngine.RAPIDOCR:
+            max_auto_cap = 2 if rapidocr_cuda else min(cpu_total, 8)
+        else:
+            max_auto_cap = cpu_total
+        worker_desc = (
+            f"auto (2..{max_auto_cap}, starting at {max(2, min(max_auto_cap, max_auto_cap // 2))})"
+            if workers == 0
+            else str(workers)
+        )
+        console.print(
+            f"[bold]Workers:[/bold] {worker_desc} | "
+            f"[bold]Sampling:[/bold] {'disabled (all frames)' if no_sample else f'{sample_fps} fps (scene_threshold={scene_threshold})'}"
+        )
+
+        # 2 & 3. Stream frames, run multi-threaded OCR + Presidio PII detection
+        preview_dir = Path("./debug_redactions")
+        checkpoint_path = output_video.with_name(f"{input_video.stem}_redaction_checkpoint.jsonl")
+        raw_segments, entity_counts, metadata = process_video_frames_parallel(
+            video_path=input_video,
+            analyzer=analyzer,
+            entities=target_entities,
+            ocr_lang=ocr_lang,
+            padding_px=padding,
+            min_score=min_score,
+            sample_fps=sample_fps,
+            scene_threshold=scene_threshold,
+            no_sample=no_sample,
+            workers=workers,
+            preview_frames=preview_frames,
+            preview_dir=preview_dir,
+            checkpoint_path=checkpoint_path,
+            resume=resume,
+            ocr_scale=effective_ocr_scale,
+            ocr_engine=ocr_engine,
+            use_cuda=rapidocr_cuda,
+        )
+        metadata.output_file = str(output_video)
+        console.print(
+            f"Processed [cyan]{metadata.sampled_frames}[/cyan] frames "
+            f"out of {metadata.total_frames} total frames ({metadata.duration_sec:.2f}s)."
+        )
+
+        # 4. Merge intervals (drop isolated 1-2 frame OCR flicker when processing all frames)
+        min_duration_sec = (2.5 / max(metadata.fps, 1.0)) if no_sample else 0.0
+        merged_segments = merge_redaction_intervals(
+            raw_segments,
+            min_duration_sec=min_duration_sec,
+        )
+        console.print(
+            f"Merged [yellow]{len(raw_segments)}[/yellow] raw detections into "
+            f"[green]{len(merged_segments)}[/green] continuous redaction segments."
+        )
+
+    # 5. Render video with FFmpeg
+    console.print(f"[bold]Rendering redacted video ({mode.value} mode)...[/bold]")
+    render_redacted_video(
+        ffmpeg_exe=ffmpeg_exe,
+        input_video=input_video,
+        output_video=output_video,
+        segments=merged_segments,
+        mode=mode,
+        encoder=encoder,
+        box_color=box_color,
+        duration_sec=metadata.duration_sec,
+    )
+
+    # 6. Write privacy-safe JSON audit report
+    report = AuditReport(
+        generated_at_utc=datetime.now(timezone.utc).isoformat(),
+        mode=mode,
+        encoder=encoder,
+        ocr_languages=ocr_lang,
+        padding_px=padding,
+        sample_fps=sample_fps,
+        scene_threshold=scene_threshold,
+        video=metadata,
+        entity_summary=dict(sorted(entity_counts.items())),
+        total_redaction_segments=len(merged_segments),
+        segments=merged_segments,
+    )
+    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    if checkpoint_path is not None:
+        checkpoint_path.unlink(missing_ok=True)
+
+    console.print(f"[bold green]Done![/bold green]")
+    console.print(f"  Redacted Video: {output_video}")
+    console.print(f"  Audit Report:   {report_path}")
+    if preview_frames:
+        console.print(f"  Debug Previews: {preview_dir.resolve()}")
+
+
+if __name__ == "__main__":
+    app()

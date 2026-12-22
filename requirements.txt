@@ -1,0 +1,18 @@
+# Core PII detection & image redaction (Microsoft Presidio)
+presidio-analyzer>=2.2.35
+presidio-image-redactor>=0.0.50
+spacy>=3.7.0
+
+# Computer vision, OCR & image processing
+opencv-python-headless>=4.9.0
+# Default CPU-friendly RapidOCR (for optional NVIDIA CUDA GPU acceleration:
+#   pip uninstall -y onnxruntime && pip install "onnxruntime-gpu==1.22.0" nvidia-cudnn-cu12)
+rapidocr-onnxruntime>=1.4.0
+pytesseract>=0.3.10
+Pillow>=10.0.0
+numpy>=1.26.0
+
+# CLI & structured audit logging
+typer>=0.12.0
+pydantic>=2.6.0
+rich>=13.7.0

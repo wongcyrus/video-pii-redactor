@@ -1,0 +1,21 @@
+# Python virtual environments & bytecode
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Video recordings & media (never commit local/private recordings)
+*.mp4
+*.mov
+*.mkv
+*.avi
+
+# Redaction artifacts, checkpoints & debug output
+*_masks.json
+*_redaction_report.json
+*_redaction_checkpoint.jsonl
+debug_redactions/
+
+# OS metadata
+.DS_Store
+Thumbs.db
