@@ -1,16 +1,16 @@
-# Zero-Cloud Video PII Redactor (`redact_video_pii.py`)
+# Privacy-First Video PII Redactor (`redact_video_pii.py`)
 
-A 100% offline, local-only Python CLI for Windows 11 that detects and redacts Personally Identifiable Information (PII) from `.mp4` screen recordings—without uploading a single frame to the cloud.
+A **privacy-first, edge-to-cloud** Python CLI for Windows 11 that detects and redacts Personally Identifiable Information (PII) from `.mp4` screen recordings **locally at the edge first**—keeping raw unredacted pixels off external networks so verified, PII-free recordings and audit logs can safely unlock **Gemini** and **Google Cloud**.
 
-Built for educators, engineers, and developer advocates working with bilingual (English + Traditional Chinese) portal recordings, the pipeline combines:
+Built for educators, engineers, and developer advocates working with bilingual (English + Traditional Chinese) portal recordings, the local edge pipeline combines:
 
 - **OpenCV** frame streaming with **static-frame reuse** and crash-safe JSONL checkpoint/resume
 - **RapidOCR** (PaddleOCR ONNX, default) with automatic NVIDIA CUDA GPU probing and CPU fallback—or optional **Tesseract OCR** (`eng` + `chi_tra`)
 - **Microsoft Presidio** (offline spaCy NER + built-in recognizers) extended with custom Hong Kong / VTC recognizers (`VTC_STUDENT_ID`, `HK_ROMANIZED_NAME`, `ZH_PERSON`, optional `VTC_MODULE_CODE`, and `CUSTOM_TERM`)
 - **FFmpeg** interval-merged solid-bar rendering (`h264_nvenc` auto-probe with `libx264` fallback) preserving original audio and resolution
-- **Google Antigravity Agent Skill** ([`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md)) for guided pre-flight checks, strict PII guardrails, review, and fast `--segments-json` re-rendering
+- **Google Antigravity Agent Skill** ([`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md)) for guided pre-flight checks, strict PII guardrails, **Gemini** multimodal review, and fast `--segments-json` re-rendering
 
-> **Read the engineering deep dive:** [Building a Zero-Cloud Video PII Redactor with Google Antigravity Skills and Local AI](docs/devto_google_developer_blog.md)
+> **Read the engineering deep dive:** [Privacy-First Video PII Redaction with Google Antigravity, Gemini, and Google Cloud](docs/devto_google_developer_blog.md)
 
 ---
 
@@ -18,7 +18,9 @@ Built for educators, engineers, and developer advocates working with bilingual (
 
 ![Architecture Diagram](docs/assets/architecture_gcp_style.png)
 
-Every video frame stays on your local machine from decode through FFmpeg encode. To handle high-framerate screen recordings efficiently, full-frame mode compares consecutive downscaled (`320×180`) grayscale frames and reuses detections whenever the mean absolute pixel difference is below `0.25`.
+Raw video pixels stay on your local machine from decode through FFmpeg encode. Once redacted, the PII-free `.mp4` and privacy-safe `AuditReport` JSON can safely flow to **Gemini** (multimodal verification, summarization, and Q&A) and **Google Cloud** (**Cloud Storage** for distribution, **Cloud Logging** + **BigQuery** for compliance dashboards, and **Vertex AI** for downstream AI).
+
+To handle high-framerate screen recordings efficiently at the edge, full-frame mode compares consecutive downscaled (`320×180`) grayscale frames and reuses detections whenever the mean absolute pixel difference is below `0.25`.
 
 ![Static-Frame Reuse Flow](docs/assets/static_frame_reuse_flow.png)
 
@@ -174,14 +176,15 @@ python redact_video_pii.py .\lecture_recording.mp4 `
 
 ---
 
-## Using with Google Antigravity
+## Using with Google Antigravity, Gemini & Google Cloud
 
-This repository ships with a workspace Agent Skill at [`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md). When you ask Google Antigravity to redact PII from a local `.mp4` screen recording, the skill guides the agent through four structured stages:
+This repository ships with a workspace Agent Skill at [`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md). When you ask Google Antigravity to redact PII from a local `.mp4` screen recording, the skill orchestrates an **edge-to-cloud privacy workflow**:
 
 1. **Automated Pre-Flight Checks:** Verifies `.venv`, `requirements.txt`, an offline spaCy model, FFmpeg, NVIDIA GPU / CUDA version (choosing the matching `onnxruntime-gpu` package or keeping CPU `onnxruntime`), and Tesseract language packs if selected.
 2. **Interactive Method Selection & Strict PII Scope:** Prompts you to choose between full-frame automated + review (recommended), full-frame automated only, or fast sampling, while enforcing strict PII boundaries (redacting names, student IDs, emails, phone numbers, and personal usernames—never course codes, institution names, UI labels, or terminal output).
-3. **Guided Execution & Audit Summary:** Runs `redact_video_pii.py` with checkpoint/resume enabled and summarizes `entity_summary`, `total_redaction_segments`, and the encoder used from the privacy-safe JSON report.
-4. **Review & Fast Re-Render Loop:** Inspects the redacted video, refines `<name>_redaction_report.json` to drop false positives (for example, `URL`-only browser bars) or add missed boxes, and re-renders via `--segments-json` without repeating OCR/Presidio.
+3. **Local Edge Execution & Audit Reasoning:** Runs `redact_video_pii.py` locally with checkpoint/resume enabled and summarizes `entity_summary`, `total_redaction_segments`, and the encoder used from the privacy-safe JSON report—spotting noise such as `URL`-only false positives before any video leaves the device.
+4. **Gemini Multimodal Review & Fast Re-Render Loop:** Inspects the redacted video with **Gemini** (multimodal video understanding), refines `<name>_redaction_report.json` to drop false positives or add missed boxes, and re-renders via `--segments-json` without repeating OCR/Presidio.
+5. **Safe Google Cloud Integration (Optional):** Once verified PII-free, the redacted `.mp4` can be stored and distributed via **Cloud Storage**, processed downstream with **Vertex AI (Gemini)** for summarization or Q&A, and its privacy-safe `AuditReport` JSON (zero raw PII text) can be ingested into **Cloud Logging** and **BigQuery** for compliance reporting.
 
 ---
 
