@@ -42,8 +42,8 @@ When `--trace` is enabled, `redact_video_pii.py` enforces privacy across three i
 
 When `--trace` is off—or if `opentelemetry-sdk` is not installed—the CLI falls back cleanly to a zero-overhead `_NoOpTracer` / `_NoOpSpan` context manager and logs a helpful warning rather than crashing.
 
-![Three-zone OpenTelemetry privacy-scrubbing reference architecture showing local pipeline spans and Google ADK auto-spans sharing one unified trace_id, passing through Defense-in-Depth Privacy Scrubbing layers A, B, and C, and exporting locally to JSONL audit traces and Google Perfetto three-swimlane flamegraph files with zero PII leaks.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/otel_privacy_scrub_architecture.png)
-<figcaption>Figure 1: Three-layer privacy-scrubbing architecture between instrumented local/ADK spans and offline JSONL / Perfetto exporters.</figcaption>
+[![Three-zone OpenTelemetry privacy-scrubbing reference architecture showing local pipeline spans and Google ADK auto-spans sharing one unified trace_id, passing through Defense-in-Depth Privacy Scrubbing layers A, B, and C, and exporting locally to JSONL audit traces and Google Perfetto three-swimlane flamegraph files with zero PII leaks.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/otel_privacy_scrub_architecture.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/otel_privacy_scrub_architecture.png?v=2)
+<figcaption>Figure 1: Three-layer privacy-scrubbing architecture between instrumented local/ADK spans and offline JSONL / Perfetto exporters. (Click image for full resolution.)</figcaption>
 
 > [!IMPORTANT]
 > The trace exporters never send telemetry over the network. Even the optional visual viewer (`https://ui.perfetto.dev`) loads `.perfetto.json` **100% client-side in your browser**—no file is uploaded to a server.
@@ -56,8 +56,8 @@ Google ADK automatically emits its own OpenTelemetry spans (`invoke_workflow`, `
 
 The result is a **single unified `trace_id`** linking every local stage to every Gemma 4 inference call—while skipping unchanged static frames entirely so you never drown the trace in `1,124` empty spans:
 
-![Unified OpenTelemetry single-trace hierarchy diagram showing root span video_pii_redact.run branching into preflight.init, frames.process (skipping 1,124 static frames with zero spans and emitting 283 ocr.frame spans containing ocr.infer, presidio.analyze, and llm_guard.batch nesting Google ADK invoke_workflow, invoke_agent, and generate_content spans), intervals.merge, ffmpeg.render, and audit_report.write—all passing through PrivacyScrubSpanProcessor before exporting local JSONL and Perfetto files with zero PII.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/unified_trace_tree_part3.png)
-<figcaption>Figure 2: Unified single-<code>trace_id</code> hierarchy nesting Google ADK auto-spans inside <code>llm_guard.batch</code> across 1,683 scrubbed spans.</figcaption>
+[![Unified OpenTelemetry single-trace hierarchy diagram showing root span video_pii_redact.run branching into preflight.init, frames.process (skipping 1,124 static frames with zero spans and emitting 283 ocr.frame spans containing ocr.infer, presidio.analyze, and llm_guard.batch nesting Google ADK invoke_workflow, invoke_agent, and generate_content spans), intervals.merge, ffmpeg.render, and audit_report.write—all passing through PrivacyScrubSpanProcessor before exporting local JSONL and Perfetto files with zero PII.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/unified_trace_tree_part3.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/unified_trace_tree_part3.png?v=2)
+<figcaption>Figure 2: Unified single-<code>trace_id</code> hierarchy nesting Google ADK auto-spans inside <code>llm_guard.batch</code> across 1,683 scrubbed spans. (Click image for full resolution.)</figcaption>
 
 Notice the two-way diagnostic richness on every non-static `ocr.frame` span:
 
@@ -133,8 +133,8 @@ Because `ocr.frame` records `uncached_lines`, `cache_hits`, and `llm_guard_ms` e
 
 Across all `283` OCR frames, the in-memory cache absorbed **`4,846` line lookups (`80.3%` overall hit rate)**—and **`76` OCR frames (`26.9%`) needed `0.0 ms` of LLM inference**. Notice how returning to Chrome at `22.0–23.5s` jumped straight to **`95.8%`** cache hits.
 
-![Perfetto bottleneck analysis and Gemma 4 cache warm-up dashboard showing real 1080p60 RTX A5000 trace data: Gemma 4 LiteRT-LM taking 333.0s (87.3% of wall clock), RapidOCR CUDA 104.6s cumulative, Presidio 14.9s, FFmpeg NVENC 3.90s, Google ADK wrapper overhead of only ~3.3 ms per batch (0.2%), the ~2.8x batching speedup opportunity (207 to 75 calls), and scene-by-scene cache hit rates rising from 64.9% in Outlook #1 to 95.8% in Chrome #3.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/perfetto_waterfall_real_run.png)
-<figcaption>Figure 3: Real traced 1080p60 telemetry from 1,683 OpenTelemetry spans (80.3% overall Gemma 4 line cache hit rate, 0 raw PII leaks).</figcaption>
+[![Perfetto bottleneck analysis and Gemma 4 cache warm-up dashboard showing real 1080p60 RTX A5000 trace data: Gemma 4 LiteRT-LM taking 333.0s (87.3% of wall clock), RapidOCR CUDA 104.6s cumulative, Presidio 14.9s, FFmpeg NVENC 3.90s, Google ADK wrapper overhead of only ~3.3 ms per batch (0.2%), the ~2.8x batching speedup opportunity (207 to 75 calls), and scene-by-scene cache hit rates rising from 64.9% in Outlook #1 to 95.8% in Chrome #3.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/perfetto_waterfall_real_run.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/perfetto_waterfall_real_run.png?v=2)
+<figcaption>Figure 3: Real traced 1080p60 telemetry from 1,683 OpenTelemetry spans (80.3% overall Gemma 4 line cache hit rate, 0 raw PII leaks). (Click image for full resolution.)</figcaption>
 
 > [!TIP]
 > You can inspect the exact same breakdown interactively: pass `--trace` locally, then open the generated `<name>_redaction_trace.perfetto.json` in `https://ui.perfetto.dev` to zoom straight into the `03 Gemma 4 / Google ADK` swimlane.

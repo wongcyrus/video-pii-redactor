@@ -38,8 +38,8 @@ This post answers both directly: loosening our ID boundary so student IDs embedd
 
 **Did anything slip through?** Yes—more than expected once we fed noisy OCR output directly to our recognizers. Below are the five gaps, how we fixed them, and real before-and-after numbers from a live GPU run.
 
-![Before and after visual comparison across three real-world detection gaps using synthetic examples: Gap 1 damaged OCR emails like alex.chanOstu.example.edu rescued from URL-only filtering, Gap 2 static-frame local text updates caught by connected-component differencing, and Gap 3 whole-line masking replaced by glyph-weighted sub-line slicing that masks ALEX CHAN while keeping MOD-101 readable.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/detection_hardening_before_after.png)
-<figcaption>Figure 1: Three post-OCR detection gaps closed in Part 2 (synthetic examples only).</figcaption>
+[![Before and after visual comparison across three real-world detection gaps using synthetic examples: Gap 1 damaged OCR emails like alex.chanOstu.example.edu rescued from URL-only filtering, Gap 2 static-frame local text updates caught by connected-component differencing, and Gap 3 whole-line masking replaced by glyph-weighted sub-line slicing that masks ALEX CHAN while keeping MOD-101 readable.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/detection_hardening_before_after.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/detection_hardening_before_after.png?v=2)
+<figcaption>Figure 1: Three post-OCR detection gaps closed in Part 2 (synthetic examples only). (Click image for full resolution.)</figcaption>
 
 ***
 
@@ -169,8 +169,8 @@ Patterns only catch what they have a pattern for. Passing `--llm-guard` adds a s
 
 Because ADK talks to LiteRT-LM via a local server by default, `redact_video_pii.py` includes a lightweight `BaseLlm` adapter that invokes the engine directly:
 
-![In-process LlmPiiGuard flow diagram showing an OCR line normalized and length-checked (CJK >= 2, ASCII >= 3) entering an in-memory cache diamond: hits reuse cached spans in 0.0 ms, while misses batch up to 16 lines through the Google ADK LlmAgent, LiteRtLmLlm BaseLlm adapter, and LiteRT-LM engine with LL_GUIDANCE constrained JSON and thinking disabled (with a red dashed error-bisection retry loop incrementing unparsed_lines at size 1), then pass substring and word-boundary verification to produce strictly additive LLM_PII boxes.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/llm_guard_flow_part2.png)
-<figcaption>Figure 2: In-process <code>LlmPiiGuard</code> execution flow using Google ADK and LiteRT-LM constrained JSON decoding.</figcaption>
+[![In-process LlmPiiGuard flow diagram showing an OCR line normalized and length-checked (CJK >= 2, ASCII >= 3) entering an in-memory cache diamond: hits reuse cached spans in 0.0 ms, while misses batch up to 16 lines through the Google ADK LlmAgent, LiteRtLmLlm BaseLlm adapter, and LiteRT-LM engine with LL_GUIDANCE constrained JSON and thinking disabled (with a red dashed error-bisection retry loop incrementing unparsed_lines at size 1), then pass substring and word-boundary verification to produce strictly additive LLM_PII boxes.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/llm_guard_flow_part2.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/llm_guard_flow_part2.png?v=2)
+<figcaption>Figure 2: In-process <code>LlmPiiGuard</code> execution flow using Google ADK and LiteRT-LM constrained JSON decoding. (Click image for full resolution.)</figcaption>
 
 ### Two Real Engineering Lessons from `litert-lm 0.21.0` & Google ADK
 
@@ -270,8 +270,8 @@ The `llm_guard` block written directly into the privacy-safe `AuditReport` JSON:
 
 No single local detector catches everything, so the pipeline now composes five explicit layers:
 
-![Five-layer defense-in-depth architecture diagram showing a green dashed 100% local offline execution boundary containing Layer 1 Frame and OCR Gate, Layer 2 Hardened Presidio Rules, and Layer 3 In-Process Gemma 4 E2B Guard via Google ADK BaseLlm and LiteRT-LM LL_GUIDANCE constrained JSON, feeding FFmpeg encoding and a blue dashed verification boundary containing Layer 4 Privacy-Safe Audit JSON with llm_guard stats and Layer 5 Gemini Multimodal QA with a red dashed segments-json fast re-render loop back to FFmpeg.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/defense_in_depth_part2.png)
-<figcaption>Figure 3: Five-layer defense-in-depth stack separating on-device detection (Layers 1–3) from metadata-only audit and Gemini video QA (Layers 4–5).</figcaption>
+[![Five-layer defense-in-depth architecture diagram showing a green dashed 100% local offline execution boundary containing Layer 1 Frame and OCR Gate, Layer 2 Hardened Presidio Rules, and Layer 3 In-Process Gemma 4 E2B Guard via Google ADK BaseLlm and LiteRT-LM LL_GUIDANCE constrained JSON, feeding FFmpeg encoding and a blue dashed verification boundary containing Layer 4 Privacy-Safe Audit JSON with llm_guard stats and Layer 5 Gemini Multimodal QA with a red dashed segments-json fast re-render loop back to FFmpeg.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/defense_in_depth_part2.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/defense_in_depth_part2.png?v=2)
+<figcaption>Figure 3: Five-layer defense-in-depth stack separating on-device detection (Layers 1–3) from metadata-only audit and Gemini video QA (Layers 4–5). (Click image for full resolution.)</figcaption>
 
 Layers 1–3 never send a pixel or a character of OCR text off your machine. Layers 4–5 see only the privacy-safe `AuditReport` JSON and the already-redacted `.mp4`.
 

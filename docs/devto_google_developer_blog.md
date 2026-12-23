@@ -42,11 +42,11 @@ Rather than treating AI orchestration and pixel processing as one monolithic ste
 
 2. **Google Antigravity & Gemini Orchestration/Verification:** Guides pre-flight checks, interactive mode selection, and strict PII guardrails via `.agents/skills/video-pii-redactor/SKILL.md`, then uses **Gemini** to audit the privacy-safe `AuditReport` JSON (zero raw PII text), inspect `<name>_redacted.mp4` via native multimodal `read_file`, and trigger fast `--segments-json` re-renders.
 
-![Reference architecture diagram showing Google Antigravity and SKILL.md orchestrating a 100% local offline execution boundary containing OpenCV frame streaming with 90.7% static-frame reuse, RapidOCR CUDA/CPU or Tesseract OCR with Microsoft Presidio, and FFmpeg NVENC encoding with a privacy-safe AuditReport JSON output, followed by a Gemini verification and refinement loop performing audit JSON analysis, multimodal read_file video QA, and fast segments-json re-rendering without re-running OCR.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/architecture_gcp_style.png)
-<figcaption>Figure 1: Privacy-first architecture keeping raw video pixels on-device while using Google Antigravity Skills and Gemini for orchestration, audit reasoning, and verification.</figcaption>
+[![Reference architecture diagram showing Google Antigravity and SKILL.md orchestrating a 100% local offline execution boundary containing OpenCV frame streaming with 90.7% static-frame reuse, RapidOCR CUDA/CPU or Tesseract OCR with Microsoft Presidio, and FFmpeg NVENC encoding with a privacy-safe AuditReport JSON output, followed by a Gemini verification and refinement loop performing audit JSON analysis, multimodal read_file video QA, and fast segments-json re-rendering without re-running OCR.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/architecture_gcp_style.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/architecture_gcp_style.png?v=2)
+<figcaption>Figure 1: Privacy-first architecture keeping raw video pixels on-device while using Google Antigravity Skills and Gemini for orchestration, audit reasoning, and verification. (Click image for full resolution.)</figcaption>
 
-![Two-plane offline redaction and Gemini verification workflow diagram showing a green local execution boundary (raw 1080p60 MP4 into redact_video_pii.py with OpenCV, OCR, and Presidio, then FFmpeg NVENC/libx264 rendering to redacted MP4 and metadata-only AuditReport JSON) feeding a blue Google Antigravity and Gemini verification boundary (audit JSON review and multimodal read_file review converging into refined segments JSON) with a red dashed fast re-render loop via --segments-json (~95s) back to FFmpeg.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/local_gemini_loop_part1.png)
-<figcaption>Figure 2: Local offline execution loop paired with Google Antigravity and Gemini audit/multimodal verification.</figcaption>
+[![Two-plane offline redaction and Gemini verification workflow diagram showing a green local execution boundary (raw 1080p60 MP4 into redact_video_pii.py with OpenCV, OCR, and Presidio, then FFmpeg NVENC/libx264 rendering to redacted MP4 and metadata-only AuditReport JSON) feeding a blue Google Antigravity and Gemini verification boundary (audit JSON review and multimodal read_file review converging into refined segments JSON) with a red dashed fast re-render loop via --segments-json (~95s) back to FFmpeg.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/local_gemini_loop_part1.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/local_gemini_loop_part1.png?v=2)
+<figcaption>Figure 2: Local offline execution loop paired with Google Antigravity and Gemini audit/multimodal verification. (Click image for full resolution.)</figcaption>
 
 ***
 
@@ -65,8 +65,8 @@ In **Google Antigravity**, custom skills live under `.agents/skills/<skill-name>
 > [!WARNING]
 > Fast keyframe sampling (`--sample --sample-fps 2.0`) reduces runtime, but carries a real risk of briefly exposing PII between sampled frames during fast scrolling or tab switches. Stick to the default full-frame mode (`--no-sample`) whenever strict privacy is required.
 
-![Antigravity Agent Skill workflow diagram depicting pre-flight checks, interactive method selection, local offline GPU redaction, audit JSON review to catch false positives, and fast zero-re-OCR re-rendering via segments-json.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/antigravity_skill_workflow.png)
-<figcaption>Figure 3: Guided workflow encoded in <code>.agents/skills/video-pii-redactor/SKILL.md</code>.</figcaption>
+[![Antigravity Agent Skill workflow diagram depicting pre-flight checks, interactive method selection, local offline GPU redaction, audit JSON review to catch false positives, and fast zero-re-OCR re-rendering via segments-json.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/antigravity_skill_workflow.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/antigravity_skill_workflow.png?v=2)
+<figcaption>Figure 3: Guided workflow encoded in <code>.agents/skills/video-pii-redactor/SKILL.md</code>. (Click image for full resolution.)</figcaption>
 
 ***
 
@@ -184,8 +184,8 @@ Every processed frame is appended immediately to `<name>_redaction_checkpoint.js
 
 If a long run is interrupted, re-running the same command validates the `header` signature, skips already-processed frames, safely ignores any partially written trailing line, and deletes the checkpoint file once the final audit report is written.
 
-![Static-frame reuse flowchart showing incoming 1080p60 frames downscaled to 320x180 grayscale and compared via mean absolute difference against a 0.25 threshold, skipping OCR on 90.7% of unchanged frames and sending only changed frames to RapidOCR and Presidio.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/static_frame_reuse_flow.png)
-<figcaption>Figure 4: Static-frame reuse decision path using 320×180 grayscale pixel differencing (<code>diff &lt; 0.25</code>).</figcaption>
+[![Static-frame reuse flowchart showing incoming 1080p60 frames downscaled to 320x180 grayscale and compared via mean absolute difference against a 0.25 threshold, skipping OCR on 90.7% of unchanged frames and sending only changed frames to RapidOCR and Presidio.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/static_frame_reuse_flow.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/static_frame_reuse_flow.png?v=2)
+<figcaption>Figure 4: Static-frame reuse decision path using 320×180 grayscale pixel differencing (<code>diff &lt; 0.25</code>). (Click image for full resolution.)</figcaption>
 
 ### 2. Dual Local OCR Engine with Automatic CUDA Probing
 
