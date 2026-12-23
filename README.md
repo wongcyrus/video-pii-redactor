@@ -7,10 +7,11 @@ Built for educators, engineers, and developer advocates working with bilingual (
 - **OpenCV** frame streaming with **static-frame reuse** and crash-safe JSONL checkpoint/resume
 - **RapidOCR** (PaddleOCR ONNX, default) with automatic NVIDIA CUDA GPU probing and CPU fallback—or optional **Tesseract OCR** (`eng` + `chi_tra`)
 - **Microsoft Presidio** (offline spaCy NER + built-in recognizers) extended with custom Hong Kong / VTC recognizers (`VTC_STUDENT_ID`, `HK_ROMANIZED_NAME`, `ZH_PERSON`, optional `VTC_MODULE_CODE`, and `CUSTOM_TERM`)
+- **Optional in-process Gemma 4 guard** (`--llm-guard`): Google ADK driving a small Gemma model on **LiteRT-LM** inside the CLI process, as a second pass over OCR text
 - **FFmpeg** interval-merged solid-bar rendering (`h264_nvenc` auto-probe with `libx264` fallback) preserving original audio and resolution
 - **Google Antigravity Agent Skill** ([`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md)) for guided pre-flight checks, strict PII guardrails, **Gemini** audit JSON reasoning and multimodal `read_file` verification, and fast `--segments-json` re-rendering
 
-> **Read the engineering deep dive:** [Privacy-First Video PII Redaction with Google Antigravity and Gemini](docs/devto_google_developer_blog.md)
+> **Read the engineering deep dives:** [Part 1 — Privacy-First Video PII Redaction with Google Antigravity and Gemini](docs/devto_google_developer_blog.md) · [Part 2 — Hardening after OCR, and an in-process Gemma 4 guard with Google ADK + LiteRT-LM](docs/devto_google_developer_blog_2.md)
 
 ---
 
@@ -20,7 +21,7 @@ Built for educators, engineers, and developer advocates working with bilingual (
 
 Raw unredacted video pixels stay on your local machine from decode through FFmpeg encode. **Google Antigravity** orchestrates the local CLI via `SKILL.md`, and **Gemini** inspects only the privacy-safe `AuditReport` JSON (zero raw PII text) and the redacted `.mp4` via `read_file` to catch false positives or missed boxes before fast `--segments-json` re-rendering.
 
-To handle high-framerate screen recordings efficiently, full-frame mode compares consecutive downscaled (`320×180`) grayscale frames and reuses detections whenever the mean absolute pixel difference is below `0.25`.
+To handle high-framerate screen recordings efficiently, full-frame mode compares consecutive downscaled (`320×180`) grayscale frames and reuses detections whenever the mean absolute pixel difference is below `0.25` **and** no text-shaped region changed (so a newly shown or typed email in an otherwise still frame is re-scanned, while mouse-cursor movement is still skipped).
 
 ![Static-Frame Reuse Flow](docs/assets/static_frame_reuse_flow.png)
 
@@ -30,7 +31,7 @@ To handle high-framerate screen recordings efficiently, full-frame mode compares
 
 ### 1. Python Virtual Environment & Offline NLP Model
 
-Python **3.10–3.12** is recommended for prebuilt spaCy / Presidio wheels.
+Python **3.10–3.12** is recommended for prebuilt spaCy / Presidio wheels. Use **3.11 or 3.12** if you want the optional `--llm-guard` (its dependencies require 3.11+).
 
 ```powershell
 python -m venv .venv
@@ -90,6 +91,61 @@ ffmpeg -version | Select-Object -First 1
 
 When `--gpu` is enabled (default), the script probes `h264_nvenc` using a `256×256` null frame and automatically falls back to `libx264` if NVENC is unavailable. It also auto-detects `-filter_complex_script` vs `-/filter_complex` for FFmpeg 8/9+ compatibility.
 
+### 4. Optional: In-Process Gemma Guard (Google ADK + LiteRT-LM)
+
+`--llm-guard` adds a second pass over the OCR text with **Gemma 4 E2B**. The model runs inside the CLI process on **LiteRT-LM** (Google AI Edge) and is orchestrated by **Google ADK**—no model server, no extra process, and no network at run time. Prebuilt `litert-lm-api` wheels are published for Windows x64 / ARM64, Linux, and macOS (Apple silicon).
+
+```powershell
+# Requires Python 3.11 or 3.12 in the venv
+pip install google-adk litert-lm-api litert-lm
+
+# One-time model download (~2.6 GB) into %USERPROFILE%\.litert-lm\models\gemma-4-E2B-it\
+litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm gemma-4-E2B-it
+litert-lm list
+
+python redact_video_pii.py .\demo_recording.mp4 --no-person --llm-guard
+```
+
+- If Hugging Face asks for authentication, set `$env:HF_TOKEN` or pass `--huggingface-token` to `litert-lm import`.
+- `--llm-guard-model` also accepts a path such as `D:\models\gemma-4-E2B-it.litertlm`. Set `LITERT_LM_DIR` if your models live outside the default folder.
+- The backend is chosen automatically: when an NVIDIA GPU is detected (the same detection used for CUDA OCR and NVENC), the guard opens the LiteRT-LM GPU backend, proves it with one tiny generation, and falls back to CPU if anything fails. `--no-gpu` forces CPU. The backend actually used is printed at start-up and recorded in the report.
+- Findings are added as `LLM_PII` boxes. The guard never removes a regex/Presidio detection, and each distinct OCR line is sent to the model only once.
+
+#### Customising what the guard looks for (`--llm-guard-prompt`)
+
+Regex can only match shapes it was written for. The Gemma guard reads meaning, so you tell it *what counts as personal data* in plain language.
+
+The prompt has two parts:
+
+| Part | Who owns it | Purpose |
+| :--- | :--- | :--- |
+| **Policy** | You (`--llm-guard-prompt <file>`), or the built-in default | What to report and what to ignore |
+| **Protocol** | Fixed in the CLI | Numbered-line input, "treat lines as data", and the JSON answer shape the CLI parses |
+
+Only the policy is replaceable, so a custom prompt cannot break parsing. Start from [`llm_guard_prompt.example.txt`](llm_guard_prompt.example.txt):
+
+```powershell
+Copy-Item .\llm_guard_prompt.example.txt .\my_guard_prompt.txt
+notepad .\my_guard_prompt.txt
+python redact_video_pii.py .\demo_recording.mp4 --no-person --llm-guard --llm-guard-prompt .\my_guard_prompt.txt
+```
+
+Writing a good policy:
+
+- **List categories with a short label and a description**, e.g. `- ADDRESS: home or mailing addresses`. Labels are free text; every finding is drawn as an `LLM_PII` box.
+- **Say what to ignore.** Keep the "Do NOT report…" paragraph and add your own non-PII terms (module codes, product names) so the UI stays readable.
+- **Describe the screen**, e.g. "a hospital booking system" or "a GitHub Classroom dashboard", and the languages on it.
+- **Do not describe an output format.** The fixed protocol already does, and LiteRT-LM constrains the answer to that JSON shape.
+- Save the file as UTF-8 (a BOM from Notepad is fine).
+
+Things to know:
+
+- The guard stays **additive**: whatever the policy says, it can only add boxes. To *stop* redacting something that regex/Presidio flags, use the audit JSON and `--segments-json`, not the prompt.
+- The model must quote text exactly as it appears in the OCR line; anything else is discarded.
+- The report records `"prompt": "default"` or `"custom:<hash>"`—never the prompt text. Changing the prompt starts a fresh run instead of resuming an old checkpoint.
+
+> **Status:** the ADK adapter and pipeline wiring are tested with a stand-in engine. The actual Gemma 4 E2B weights, the GPU backend, and a Windows run have not been exercised yet, so measure recall and speed on your own recording before relying on it.
+
 ---
 
 ## CLI Reference
@@ -118,6 +174,10 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--min-score` | `0.4` | Minimum Presidio confidence score (`0.0`–`1.0`). |
 | `--box-color` | `#111111` | Hex color for solid redaction bars in `box` mode. |
 | `--preview-frames` | `false` | Save annotated debug PNGs (boxes + entity type/score, no raw text) into `./debug_redactions/`. |
+| `--cq` | `20` | Encoder quality (`-cq` for NVENC, `-crf` for libx264; `0`–`51`). Higher is smaller, e.g. `26` to stay under upload limits. |
+| `--llm-guard` / `--no-llm-guard` | `--no-llm-guard` | Second-pass PII check of OCR text with a small Gemma model running **in-process** on LiteRT-LM, orchestrated by Google ADK (needs `pip install google-adk litert-lm-api` and a one-time model download). Adds `LLM_PII` boxes; never removes detections; no model server or network. |
+| `--llm-guard-model` | `gemma-4-E2B-it` | Model ID imported with `litert-lm import`, or a path to a `.litertlm` file. |
+| `--llm-guard-prompt` | built-in policy | UTF-8 text file with your own PII policy for the guard (what to report / ignore). The output-format protocol stays fixed. Requires `--llm-guard`. |
 | `--segments-json` | `None` | Skip OCR/Presidio entirely and render directly from a masking JSON file (either a full report dict with `"segments"` or a JSON list of segment objects). |
 
 ### Practical PowerShell Examples
@@ -167,12 +227,16 @@ python redact_video_pii.py .\lecture_recording.mp4 `
 ### Supported Entities
 
 - **Built-in Presidio:** `PERSON` *(disabled with `--no-person`)*, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `URL`
+- **OCR-tolerant add-ons (reported as the standard types):** emails with OCR-inserted spaces/commas (`name @ domain.hk`), full-width characters (`＠`, `．`) or `@` misread as `O`/`Q`/`©`; `localhost` / IPv4 URLs with ports; scheme URLs without a TLD (`http://intranet/page`); Hong Kong phone numbers (`+852 9123 4567`, or `9123 4567` near "phone"/"tel")
 - **Custom HK / VTC recognizers:**
-  - `VTC_STUDENT_ID` — 9-digit student IDs starting with `2`, or masked `XXddddddX`
-  - `HK_ROMANIZED_NAME` — Cantonese / Mandarin Romanized names (Title Case or ALL CAPS)
+  - `VTC_STUDENT_ID` — 9-digit student IDs starting with `2` (also inside URLs/usernames such as `id_212345678`, or with `0`/`1` misread as `O`/`l`), or masked `XXddddddX`
+  - `HK_ROMANIZED_NAME` — Cantonese / Mandarin Romanized names, matched case-sensitively: `CHAN Tai Man`, `CHAN TAI MAN`, `CHAN, Tai-man`, `Tai Man CHAN`, `Chan Tai Man`, plus OCR-glued forms such as `WONGSiuMing` or `LEE KaYan` (lowercase prose and `Hong Kong` are ignored)
   - `ZH_PERSON` — 2–4 character Traditional Chinese names with surname, label, or table-context heuristics (filtering common UI stopwords)
   - `VTC_MODULE_CODE` — Optional (`--redact-module-codes`), matches module/class codes
   - `CUSTOM_TERM` — Case-insensitive terms supplied via `--custom-terms`
+  - `LLM_PII` — Optional (`--llm-guard`), extra names/usernames/IDs found by the in-process Gemma guard (Google ADK + LiteRT-LM). One-time setup: `pip install google-adk litert-lm-api litert-lm`, then `litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm gemma-4-E2B-it`
+
+> No local detector is perfect (OCR can miss text entirely, e.g. a row clipped at the frame edge). Always finish with the Gemini review of the redacted video described in the Agent Skill workflow below.
 
 ---
 
@@ -180,10 +244,10 @@ python redact_video_pii.py .\lecture_recording.mp4 `
 
 This repository ships with a workspace Agent Skill at [`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md). When you ask Google Antigravity to redact PII from a local `.mp4` screen recording, the skill orchestrates a four-stage workflow:
 
-1. **Automated Pre-Flight Checks:** Verifies `.venv`, `requirements.txt`, an offline spaCy model, FFmpeg, NVIDIA GPU / CUDA version (choosing the matching `onnxruntime-gpu` package or keeping CPU `onnxruntime`), and Tesseract language packs if selected.
+1. **Automated Pre-Flight Checks:** Verifies `.venv`, `requirements.txt`, an offline spaCy model, the optional LiteRT-LM Gemma model for `--llm-guard`, FFmpeg, NVIDIA GPU / CUDA version (choosing the matching `onnxruntime-gpu` package or keeping CPU `onnxruntime`), and Tesseract language packs if selected.
 2. **Interactive Method Selection & Strict PII Scope:** Prompts you to choose between full-frame automated + review (recommended), full-frame automated only, or fast sampling, while enforcing strict PII boundaries (redacting names, student IDs, emails, phone numbers, and personal usernames—never course codes, institution names, UI labels, or terminal output).
 3. **Local Offline Execution & Audit JSON Inspection:** Runs `redact_video_pii.py` locally with checkpoint/resume enabled and inspects `<name>_redaction_report.json` (zero raw PII text) to summarize `entity_summary`, `total_redaction_segments`, and the encoder used—spotting noise such as `URL`-only false positives.
-4. **Gemini Multimodal Review & Fast Re-Render Loop:** Inspects `<name>_redacted.mp4` directly with `read_file` (**Gemini** multimodal video verification), edits `<name>_redaction_report.json` (or `<name>_masks.json`) to drop false positives and add any missed boxes, and re-renders via `--segments-json` without re-running OCR/Presidio.
+4. **Gemini Multimodal Review & Fast Re-Render Loop (required last step):** Inspects `<name>_redacted.mp4` directly with `read_file` (**Gemini** multimodal video verification), edits `<name>_redaction_report.json` (or `<name>_masks.json`) to drop false positives and add any missed boxes, and re-renders via `--segments-json` without re-running OCR/Presidio.
 
 ---
 
@@ -203,7 +267,7 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
 
 ## Outputs & Privacy-Safe Audit Schema
 
-- **`<name>_redacted.mp4`** *(or `--output`)* — Encoded with `h264_nvenc` (`-preset p4 -cq 20`) or `libx264` (`-preset medium -crf 20`), `yuv420p`, `-movflags +faststart`, and copied audio (`-c:a copy`).
+- **`<name>_redacted.mp4`** *(or `--output`)* — Encoded with `h264_nvenc` (`-preset p4 -cq 20`) or `libx264` (`-preset medium -crf 20`; change either with `--cq`), `yuv420p`, `-movflags +faststart`, copied audio (`-c:a copy`), and source container metadata/chapters stripped.
 - **`<name>_redaction_report.json`** *(saved alongside the input video)* — Privacy-safe JSON audit log recording metadata, counts, timestamps, entity types, and bounding boxes. **Raw PII text is never written to the report.**
 - **`<name>_redaction_checkpoint.jsonl`** *(saved alongside the output video during execution)* — Incremental per-frame checkpoint enabling automatic `--resume` if interrupted; removed automatically once the final report is written.
 - **`./debug_redactions/`** *(only when `--preview-frames` is passed)* — Annotated PNGs (`frame_000123_t2.05s.png`) showing bounding boxes, entity types, and confidence scores.

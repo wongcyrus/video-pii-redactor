@@ -4,8 +4,9 @@ description: >-
   Redacts Personally Identifiable Information (PII) from local .mp4 screen recordings
   100% offline using OpenCV frame streaming/sampling, RapidOCR (PaddleOCR ONNX, with
   automatic CUDA GPU or CPU fallback) or Tesseract OCR (eng + chi_tra), Microsoft
-  Presidio (built-in + Hong Kong/VTC student ID, Romanized name, and Chinese name
-  recognizers), and FFmpeg (h264_nvenc with libx264 fallback). Use when the user asks
+  Presidio (built-in + OCR-tolerant email/URL/phone patterns and Hong Kong/VTC student
+  ID, Romanized name, and Chinese name recognizers), an optional in-process Gemma guard
+  (Google ADK + LiteRT-LM), and FFmpeg (h264_nvenc with libx264 fallback). Use when the user asks
   to redact or mask PII, student IDs, names, emails, or sensitive portal info in an
   .mp4 video.
 ---
@@ -19,7 +20,7 @@ This skill guides you through running [redact_video_pii.py](../../../redact_vide
 Before running redaction, verify and ensure every required dependency is installed:
 
 1. **Python Virtual Environment & Packages**:
-   - Check if `.venv\Scripts\python.exe` exists; if not, create it (Python 3.10–3.12 recommended):
+   - Check if `.venv\Scripts\python.exe` exists; if not, create it (Python 3.10–3.12 recommended; **3.11 or 3.12 is required** if the user wants `--llm-guard`):
      ```powershell
      python -m venv .venv
      .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -59,6 +60,23 @@ Before running redaction, verify and ensure every required dependency is install
      ```
      Ensure **both** `eng` and `chi_tra` are listed. If `tesseract` is missing, install it (`winget install UB-Mannheim.TesseractOCR`). If `chi_tra` is missing, download `chi_tra.traineddata` from `https://github.com/tesseract-ocr/tessdata_fast/raw/main/chi_tra.traineddata` into `C:\Program Files\Tesseract-OCR\tessdata\chi_tra.traineddata` (or a local folder via `TESSDATA_PREFIX`).
 
+4. **Optional In-Process Gemma Guard (`--llm-guard`, Google ADK + LiteRT-LM)**:
+   Only needed when the user asks for the extra LLM guard. The model runs inside the CLI process on LiteRT-LM (Google AI Edge); there is no model server and nothing leaves the machine.
+   - Confirm the venv uses Python 3.11 or 3.12 (`.\.venv\Scripts\python.exe --version`). `google-adk` and `litert-lm-api` do not install on 3.10.
+   - Install the runtime (prebuilt wheels exist for Windows x64 and ARM64) and import the model once (about 2.6 GB; this is the only step that uses the network):
+     ```powershell
+     .\.venv\Scripts\python.exe -m pip install google-adk litert-lm-api litert-lm
+     .\.venv\Scripts\litert-lm.exe import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm gemma-4-E2B-it
+     ```
+     If Hugging Face asks for authentication, set `$env:HF_TOKEN` first or pass `--huggingface-token`.
+   - Verify the model is in place (default location `%USERPROFILE%\.litert-lm\models\gemma-4-E2B-it\model.litertlm`, or under `$env:LITERT_LM_DIR` if set):
+     ```powershell
+     .\.venv\Scripts\litert-lm.exe list
+     Test-Path "$env:USERPROFILE\.litert-lm\models\gemma-4-E2B-it\model.litertlm"
+     ```
+   - Do not ask the user to choose a backend. The CLI uses the GPU automatically when an NVIDIA GPU is detected, tests it with one tiny generation, and falls back to CPU on any failure (`--no-gpu` forces CPU). Report the backend shown on the `LLM Guard:` line.
+   - If the model is missing or the packages are not installed, the CLI stops with the exact command to run. Never point the guard at a remote or hosted model.
+
 ## Procedure
 
 > **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **emails**, **phone numbers**, and **personal usernames**. **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), generic URLs, UI labels, or code/terminal output.
@@ -78,6 +96,9 @@ Before running redaction, verify and ensure every required dependency is install
    - `--resume / --no-resume`: Automatically resumes from `<name>_redaction_checkpoint.jsonl` if interrupted (default `--resume`).
    - `--custom-terms`: Comma-separated blocklist or path to a `.txt` file for specific PII terms (e.g., `"Wong Chun Yin, Cyrus,cywong"`). Do not include non-PII terms like institution or module names.
    - `--no-person`: Disable English NER `PERSON` detection to reduce false positives on UI labels.
+   - `--llm-guard`: Optional second-pass check of OCR text with Gemma 4 E2B running in-process on LiteRT-LM through Google ADK (see Pre-Flight Check 4). It only adds `LLM_PII` boxes and never removes a detection. `--llm-guard-model` accepts an imported model ID or a `.litertlm` path. GPU or CPU is selected automatically.
+   - `--llm-guard-prompt`: Path to a UTF-8 text file with a custom PII policy for the guard. Offer this when the recording is not a student portal or the user names extra categories (addresses, grades, patient numbers). Copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists so they still follow the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol). The prompt can only add `LLM_PII` boxes; it cannot switch off regex/Presidio detections.
+   - `--cq`: Encoder quality (default `20`); use `--cq 26` when the output must stay under the 100 MB `read_file` limit.
    - `--preview-frames`: Add when the user wants to inspect `./debug_redactions/` PNGs before/after encoding.
 
 2. **Run Redaction**:
@@ -85,14 +106,17 @@ Before running redaction, verify and ensure every required dependency is install
    ```powershell
    python redact_video_pii.py "<input_video.mp4>"
    ```
-   Append `--sample --sample-fps 4.0`, `--no-gpu`, `--custom-terms`, `--no-person`, `--preview-frames`, or `--output` as needed.
+   Append `--sample --sample-fps 4.0`, `--no-gpu`, `--custom-terms`, `--no-person`, `--llm-guard`, `--cq 26`, `--preview-frames`, or `--output` as needed.
 
 3. **Verify Outputs**:
    - Confirm `<name>_redacted.mp4` was created and is non-empty.
    - Inspect `<name>_redaction_report.json` (which logs timestamps, entity types, and coordinates without raw PII text) and summarize `entity_summary`, `total_redaction_segments`, and `encoder` used (`h264_nvenc` or `libx264`).
+   - If `--llm-guard` was used, also report the `llm_guard` block (`model`, `runtime`, `prompt`, `unique_lines_checked`, `spans_found`, `unparsed_lines`). A non-zero `unparsed_lines` means those lines were covered by the regex/NER recognizers only.
+   - When removing non-PII false positives, only drop segments whose `entity_types` is exactly `["URL"]`. Never drop a segment that also lists `EMAIL_ADDRESS`, `VTC_STUDENT_ID`, `PHONE_NUMBER`, a name type, or `LLM_PII`. Reports produced before the OCR-tolerant email patterns were added can label a damaged email as `URL`-only, so re-run detection instead of filtering an old report.
    - If `--preview-frames` was enabled, check `./debug_redactions/` for annotated debug PNGs.
 
-4. **Antigravity Review & Refinement (Optional / High-Accuracy Pass)**:
+4. **Final Gemini Verification & Refinement (Required Last Step)**:
+   No local detector is perfect: OCR can miss text entirely (for example a row clipped at the frame edge), and then no pattern or local LLM can catch it. Always finish with this review unless the user explicitly chose the automated-only method.
    - Read `<name>_redacted.mp4` (and/or the original `.mp4` video) **directly** with `read_file` to inspect the full video.
    - **NEVER** sample, randomly pick, or extract PNG frames with FFmpeg/OpenCV as a substitute for reading the video, and never claim full-video verification from sampled frames.
    - If any false positives (e.g., UI buttons) or missed PII (e.g., dense table names/IDs) are visible, edit `<name>_redaction_report.json` (or write `<name>_masks.json` as a list of `{"x","y","w","h","t_start","t_end","entity_types"}` objects) to remove false positives and add missed boxes.

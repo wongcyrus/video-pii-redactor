@@ -16,3 +16,8 @@ numpy>=1.26.0
 typer>=0.12.0
 pydantic>=2.6.0
 rich>=13.7.0
+
+# Optional: in-process Gemma guard (--llm-guard) via Google ADK + LiteRT-LM (Google AI Edge)
+# Requires Python 3.11+; Windows x64/ARM64, Linux and macOS wheels are available.
+#   pip install google-adk litert-lm-api litert-lm
+#   litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm gemma-4-E2B-it
