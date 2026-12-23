@@ -169,19 +169,8 @@ Patterns only catch what they have a pattern for. Passing `--llm-guard` adds a s
 
 Because ADK talks to LiteRT-LM via a local server by default, `redact_video_pii.py` includes a lightweight `BaseLlm` adapter that invokes the engine directly:
 
-```mermaid
-flowchart LR
-    A["OCR Line"] --> B["Normalize & Length Check (CJK>=2, ASCII>=3)"]
-    B --> C{"In-Memory Cache?"}
-    C -->|Hit| H["Reuse Spans"]
-    C -->|Miss| D["Batch of 16 Lines"]
-    D --> E["ADK LlmAgent (callable instruction)"]
-    E --> F["LiteRtLmLlm (BaseLlm Adapter)"]
-    F --> G["LiteRT-LM Engine (LL_GUIDANCE JSON)"]
-    G -.->|Runtime/Parse Error| D2["Bisect Batch (unparsed_lines at size 1)"]
-    G --> I["Substring & Word-Boundary Verify"]
-    I --> J["Additive LLM_PII Box (Never Un-Redacts)"]
-```
+![In-process LlmPiiGuard flow diagram showing an OCR line normalized and length-checked (CJK >= 2, ASCII >= 3) entering an in-memory cache diamond: hits reuse cached spans in 0.0 ms, while misses batch up to 16 lines through the Google ADK LlmAgent, LiteRtLmLlm BaseLlm adapter, and LiteRT-LM engine with LL_GUIDANCE constrained JSON and thinking disabled (with a red dashed error-bisection retry loop incrementing unparsed_lines at size 1), then pass substring and word-boundary verification to produce strictly additive LLM_PII boxes.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/llm_guard_flow_part2.png)
+<figcaption>Figure 2: In-process <code>LlmPiiGuard</code> execution flow using Google ADK and LiteRT-LM constrained JSON decoding.</figcaption>
 
 ### Two Real Engineering Lessons from `litert-lm 0.21.0` & Google ADK
 
@@ -228,7 +217,7 @@ We ran the updated pipeline live on an anonymized **`23.45s` (`1,407` frames @ `
 LLM Guard: gemma-4-E2B-it via Google ADK on LiteRT-LM (gpu, in-process, prompt: default)
 ```
 
-| Metric (Same 23.45s 1080p60 Clip) | Part 1 Automated | Part 2 (`--llm-guard`, GPU) | Delta |
+| Metric (Same 23.45s 1080p60 Clip) | Part 1 (`--no-person`, `--custom-terms`) | Part 2 (`--llm-guard` only) | Delta |
 | :--- | ---: | ---: | :--- |
 | Static frames skipped | `1,224` | `1,124` | `+100` local-text frames checked |
 | `PHONE_NUMBER` raw detections | `1` | **`151`** (`18` merged) | Caught labeled & formatted phones |
@@ -237,6 +226,8 @@ LLM Guard: gemma-4-E2B-it via Google ADK on LiteRT-LM (gpu, in-process, prompt: 
 | `LLM_PII` raw detections (no `--custom-terms`) | — | **`1,276`** (`91` merged, `61` `LLM_PII`-only) | Caught names via Gemma 4 E2B |
 | `VTC_STUDENT_ID` surviving segments | `1` | **`0`** | 1 raw flicker hit dropped cleanly |
 | Total wall time (1,407 frames, GPU) | — | **`6m 27s`** (`6m 16s` OCR+Gemma, `3s` NVENC) | `387.08s` total |
+
+*CLI flag transparency:* Both runs processed the exact same 23.45s (`1,407`-frame) 1080p60 recording on the RTX A5000. The Part 1 run relied on `--no-person --custom-terms` (adding `611` `CUSTOM_TERM` hits and disabling spaCy `PERSON`), whereas the Part 2 run intentionally used `--llm-guard` alone—with zero `--custom-terms` and default `PERSON` enabled—to measure raw out-of-the-box recall. (The Gap 1–5 micro-tables earlier in the post come from synthetic unit-test fixtures, as labeled.)
 
 The `llm_guard` block written directly into the privacy-safe `AuditReport` JSON:
 
@@ -280,7 +271,7 @@ The `llm_guard` block written directly into the privacy-safe `AuditReport` JSON:
 No single local detector catches everything, so the pipeline now composes five explicit layers:
 
 ![Five-layer defense-in-depth architecture diagram showing a green dashed 100% local offline execution boundary containing Layer 1 Frame and OCR Gate, Layer 2 Hardened Presidio Rules, and Layer 3 In-Process Gemma 4 E2B Guard via Google ADK BaseLlm and LiteRT-LM LL_GUIDANCE constrained JSON, feeding FFmpeg encoding and a blue dashed verification boundary containing Layer 4 Privacy-Safe Audit JSON with llm_guard stats and Layer 5 Gemini Multimodal QA with a red dashed segments-json fast re-render loop back to FFmpeg.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/defense_in_depth_part2.png)
-<figcaption>Figure 2: Five-layer defense-in-depth stack separating on-device detection (Layers 1–3) from metadata-only audit and Gemini video QA (Layers 4–5).</figcaption>
+<figcaption>Figure 3: Five-layer defense-in-depth stack separating on-device detection (Layers 1–3) from metadata-only audit and Gemini video QA (Layers 4–5).</figcaption>
 
 Layers 1–3 never send a pixel or a character of OCR text off your machine. Layers 4–5 see only the privacy-safe `AuditReport` JSON and the already-redacted `.mp4`.
 
