@@ -15,6 +15,7 @@ In this project, we keep every raw video pixel **100% local and offline** inside
 
 ## Table of Contents
 
+- [Video Walkthrough](#video-walkthrough)
 - [Architecture: Local Offline Pipeline + Antigravity & Gemini](#architecture-overview)
 - [Google Antigravity + Agent Skills as the Orchestration Plane](#antigravity-skills)
 - [Google Gemini: Audit Reasoning & Multimodal Video Verification](#gemini-verification)
@@ -22,6 +23,14 @@ In this project, we keep every raw video pixel **100% local and offline** inside
 - [Real-World Benchmark (1080p60 on RTX A5000)](#real-world-benchmark)
 - [Quick Start (Windows PowerShell)](#quick-start)
 - [Try Building Your Own Antigravity Skill](#closing-cta)
+
+***
+
+## Video Walkthrough <a name="video-walkthrough"></a>
+
+Watch the privacy-first redaction pipeline in action on [YouTube](https://www.youtube.com/watch?v=UncQpQmF3q0):
+
+{% youtube UncQpQmF3q0 %}
 
 ***
 
