@@ -165,6 +165,7 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--no-sample` / `--sample` | `--no-sample` | Process every frame by default (with static-frame reuse skipping unchanged frames). Pass `--sample` for faster keyframe sampling. |
 | `--sample-fps` | `2.0` | Baseline OCR sampling rate in FPS when `--sample` is enabled (`0.1`–`30.0`). |
 | `--scene-threshold` | `12.0` | Mean pixel-diff threshold (`1.0`–`100.0`, 0–255 scale) to trigger immediate scene-change OCR when `--sample` is enabled. |
+| `--static-refresh-frames` | `120` | Force a fresh full-frame OCR after this many consecutive static-reused frames (`0`–`3600`; `0` disables periodic refresh). |
 | `--ocr-engine` | `rapidocr` | OCR backend: `rapidocr` (PaddleOCR ONNX, best for UI tables) or `tesseract`. |
 | `--ocr-scale` | `1.0` (`rapidocr`) / `2.0` (`tesseract`) | Upscale factor before OCR (`1.0`–`4.0`). |
 | `--gpu` / `--no-gpu` | `--gpu` | Auto-use NVIDIA GPU (CUDA OCR + `h264_nvenc`) when available; pass `--no-gpu` for CPU-only execution. |
@@ -321,4 +322,12 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
     }
   ]
 }
+```
+
+### Testing
+
+Run the recognizer and hardening unit test suite locally with:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```

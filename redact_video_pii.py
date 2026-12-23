@@ -471,6 +471,11 @@ STATIC_TEXT_MIN_WIDTH = 4
 STATIC_MAX_CHANGED_PIXELS = 60
 
 
+# High-risk entity types that preserve the full OCR token/line box instead of
+# glyph-weighted sub-line narrowing, reducing the risk of clipped edges.
+_WHOLE_LINE_ENTITIES: frozenset[str] = frozenset({"VTC_STUDENT_ID"})
+
+
 def _is_static_frame(prev_gray: np.ndarray, curr_gray: np.ndarray) -> bool:
     diff = cv2.absdiff(prev_gray, curr_gray)
     if float(np.mean(diff)) >= STATIC_MEAN_DIFF:
@@ -832,29 +837,37 @@ def build_analyzer(
         if n not in english_word_surnames
     )
     hk_title_word_surnames = "|".join(sorted(n.title() for n in english_word_surnames))
-    not_place = r"(?!Kong\b|KONG\b)"
+    not_place = r"(?!(?:Kong|KONG)(?![A-Za-z0-9]))"
     not_after_hong = r"(?<!Hong\s)(?<!Hong\s\s)(?<!Hong-)(?<!HONG\s)(?<!HONG\s\s)(?<!HONG-)"
     # Second given name may be hyphenated, spaced (uppercase start), or glued by OCR
     # ("Tai-man", "Tai Man", "TaiMan") — lowercase words after whitespace are rejected.
+    # Use explicit ASCII lookarounds instead of \b so names adjacent to "_" or CJK match.
     given_title = r"[A-Z][a-z]{1,12}(?:(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}|[A-Z][a-z]{1,12})?"
     given_caps = r"[A-Z]{2,12}(?:[-\s][A-Z]{2,12})?"
     hk_name_patterns = [
         Pattern(
             name="hk_romanized_name_title",
-            regex=rf"{not_after_hong}\b(?:{hk_romanized_surnames}),?\s+{not_place}{given_title}\b",
+            regex=(
+                rf"{not_after_hong}(?<![A-Za-z0-9])(?:{hk_romanized_surnames}),?\s+"
+                rf"{not_place}{given_title}(?![A-Za-z0-9])"
+            ),
             score=0.85,
         ),
         Pattern(
             name="hk_romanized_name_caps",
-            regex=rf"{not_after_hong}\b(?:{hk_romanized_surnames}),?\s+{not_place}{given_caps}\b",
+            regex=(
+                rf"{not_after_hong}(?<![A-Za-z0-9])(?:{hk_romanized_surnames}),?\s+"
+                rf"{not_place}{given_caps}(?![A-Za-z0-9])"
+            ),
             score=0.85,
         ),
         # Require two given names for surname "IP" / "Ip" so bare IT terms stay visible
         Pattern(
             name="hk_romanized_name_ip_surname",
             regex=(
-                rf"\b(?:IP|Ip),?\s+{not_place}"
-                r"(?:[A-Z][a-z]{1,12}(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}|[A-Z]{2,12}[-\s][A-Z]{2,12})\b"
+                rf"(?<![A-Za-z0-9])(?:IP|Ip),?\s+{not_place}"
+                r"(?:[A-Z][a-z]{1,12}(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}|[A-Z]{2,12}[-\s][A-Z]{2,12})"
+                r"(?![A-Za-z0-9])"
             ),
             score=0.75,
         ),
@@ -862,35 +875,38 @@ def build_analyzer(
         Pattern(
             name="hk_romanized_name_glued_long",
             regex=(
-                rf"\b(?:{hk_glued_long_surnames})[A-Z][a-z]{{1,12}}"
-                r"(?:\s?[A-Z][a-z]{1,12})?\b"
+                rf"(?<![A-Za-z0-9])(?:{hk_glued_long_surnames})[A-Z][a-z]{{1,12}}"
+                r"(?:\s?[A-Z][a-z]{1,12})?(?![A-Za-z0-9])"
             ),
             score=0.6,
         ),
         Pattern(
             name="hk_romanized_name_glued_short",
             regex=(
-                rf"\b(?:{hk_glued_short_surnames})[A-Z][a-z]{{1,12}}"
-                r"\s?[A-Z][a-z]{1,12}\b"
+                rf"(?<![A-Za-z0-9])(?:{hk_glued_short_surnames})[A-Z][a-z]{{1,12}}"
+                r"\s?[A-Z][a-z]{1,12}(?![A-Za-z0-9])"
             ),
             score=0.6,
         ),
         Pattern(
             name="hk_romanized_name_given_first",
-            regex=rf"\b{given_title}\s+(?:{hk_romanized_surnames})\b",
+            regex=rf"(?<![A-Za-z0-9]){given_title}\s+(?:{hk_romanized_surnames})(?![A-Za-z0-9])",
             score=0.7,
         ),
         Pattern(
             name="hk_romanized_name_title_word_surname",
             regex=(
-                rf"{not_after_hong}\b(?:{hk_title_word_surnames}),?\s+{not_place}"
-                r"[A-Z][a-z]{1,12}(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}\b"
+                rf"{not_after_hong}(?<![A-Za-z0-9])(?:{hk_title_word_surnames}),?\s+{not_place}"
+                r"[A-Z][a-z]{1,12}(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}(?![A-Za-z0-9])"
             ),
             score=0.6,
         ),
         Pattern(
             name="hk_romanized_name_title_surname",
-            regex=rf"{not_after_hong}\b(?:{hk_title_surnames}),?\s+{not_place}{given_title}\b",
+            regex=(
+                rf"{not_after_hong}(?<![A-Za-z0-9])(?:{hk_title_surnames}),?\s+"
+                rf"{not_place}{given_title}(?![A-Za-z0-9])"
+            ),
             score=0.6,
         ),
     ]
@@ -922,15 +938,16 @@ def build_analyzer(
                 Pattern(
                     name="ocr_loose_email",
                     regex=(
-                        r"[\w+\-]+(?:\.\s?[\w+\-]+){0,8}\s?@\s?[a-z0-9][a-z0-9\-]*"
+                        r"[A-Za-z0-9_+\-]+(?:\.\s?[A-Za-z0-9_+\-]+){0,8}\s?@\s?[a-z0-9][a-z0-9\-]*"
                         r"(?:\.[a-z0-9\-]+|"
                         r"(?:,\s?|\.\s)[a-z0-9][a-z0-9\-]*(?=[.,]\s?[a-z0-9])|"
-                        rf"(?:,\s?|\.\s){tlds}\b)+"
+                        rf"(?:,\s?|\.\s){tlds}(?![A-Za-z0-9]))+"
                     ),
                     score=0.7,
                 ),
             ],
             supported_language="en",
+            global_regex_flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
         )
     )
     # OCR sometimes reads "@" as "O", "Q", "©" or "®" (name.surnameOstu.vtc.edu.hk). Presidio
@@ -946,7 +963,7 @@ def build_analyzer(
                     name="ocr_misread_at_email_symbol",
                     regex=(
                         r"(?<![A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?"
-                        rf"[©®][a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.{tlds}\b"
+                        rf"[©®][a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.{tlds}(?![A-Za-z0-9])"
                     ),
                     score=0.6,
                 ),
@@ -956,7 +973,7 @@ def build_analyzer(
                         r"(?<![A-Za-z0-9])"
                         r"(?:[A-Za-z0-9]+[._\-][A-Za-z0-9._\-]*[A-Za-z0-9]"
                         r"|[A-Za-z0-9._\-]*[0-9][A-Za-z0-9._\-]*[A-Za-z0-9]?)"
-                        rf"[OQ][a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.{tlds}\b"
+                        rf"[OQ][a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.{tlds}(?![A-Za-z0-9])"
                     ),
                     score=0.6,
                 ),
@@ -965,7 +982,7 @@ def build_analyzer(
                     regex=(
                         r"(?<![A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?[OQ]"
                         r"(?:(?:gmail|yahoo|hotmail|outlook|icloud|live|msn|proton|protonmail|qq|163|126)\.(?:com|cn|hk)"
-                        r"|(?:[a-z0-9][a-z0-9\-]*\.)+edu(?:\.[a-z]{2})?)\b"
+                        r"|(?:[a-z0-9][a-z0-9\-]*\.)+edu(?:\.[a-z]{2})?)(?![A-Za-z0-9])"
                     ),
                     score=0.6,
                 ),
@@ -981,28 +998,31 @@ def build_analyzer(
             patterns=[
                 Pattern(
                     name="scheme_url",
-                    regex=r"\b(?:https?|ftp|wss?|file)://[^\s\"'<>]+",
+                    regex=r"(?<![A-Za-z0-9])(?:https?|ftp|wss?|file)://[^\s\"'<>]+",
                     score=0.6,
                 ),
                 Pattern(
                     name="localhost_or_private_ip_url",
                     regex=(
-                        rf"(?<![\w.])(?:localhost|{private_ip})"
-                        r"(?::\d{2,5})?(?:/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)?(?![\w]|\.\w)"
+                        rf"(?<![A-Za-z0-9.])(?:localhost|{private_ip})"
+                        r"(?::\d{2,5})?(?:/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)?"
+                        r"(?![A-Za-z0-9]|\.[A-Za-z0-9])"
                     ),
                     score=0.6,
                 ),
                 Pattern(
                     name="ip_url_with_port_or_path",
                     regex=(
-                        rf"(?<![\w.]){any_ip}"
+                        rf"(?<![A-Za-z0-9.]){any_ip}"
                         r"(?::\d{2,5}(?:/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)?"
-                        r"|/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)(?![\w]|\.\w)"
+                        r"|/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)"
+                        r"(?![A-Za-z0-9]|\.[A-Za-z0-9])"
                     ),
                     score=0.6,
                 ),
             ],
             supported_language="en",
+            global_regex_flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
         )
     )
     registry.add_recognizer(
@@ -1036,6 +1056,7 @@ def build_analyzer(
             ],
             context=["phone", "tel", "mobile", "contact", "whatsapp", "電話", "手機", "聯絡"],
             supported_language="en",
+            global_regex_flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
         )
     )
 
@@ -1055,12 +1076,12 @@ def build_analyzer(
         module_patterns = [
             Pattern(
                 name="vtc_module_code",
-                regex=r"\b(?:IT|SE|CS|AI|DS|CY|HD|EN|BA|GE)\d{4,5}[A-Z]?\b",
+                regex=r"(?<![A-Za-z0-9])(?:IT|SE|CS|AI|DS|CY|HD|EN|BA|GE)\d{4,6}[A-Z]?(?![A-Za-z0-9])",
                 score=0.80,
             ),
             Pattern(
                 name="vtc_class_code",
-                regex=r"\b(?:IT|SE|CS|AI|DS|CY|HD)\d{2,4}-[1-9][A-Z]?\b",
+                regex=r"(?<![A-Za-z0-9])(?:IT|SE|CS|AI|DS|CY|HD)\d{2,4}-[1-9][A-Z]?(?![A-Za-z0-9])",
                 score=0.80,
             ),
         ]
@@ -1069,6 +1090,7 @@ def build_analyzer(
                 supported_entity="VTC_MODULE_CODE",
                 patterns=module_patterns,
                 supported_language="en",
+                global_regex_flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
             )
         )
         target_entities.append("VTC_MODULE_CODE")
@@ -1081,12 +1103,12 @@ def build_analyzer(
         custom_patterns: list[Pattern] = []
         for idx, term in enumerate(custom_terms):
             escaped = re.escape(term)
-            prefix = r"\b" if term[0].isalnum() and term[0].isascii() else ""
-            suffix = r"\b" if term[-1].isalnum() and term[-1].isascii() else ""
+            prefix = r"(?<![A-Za-z0-9])" if term[0].isalnum() and term[0].isascii() else ""
+            suffix = r"(?![A-Za-z0-9])" if term[-1].isalnum() and term[-1].isascii() else ""
             custom_patterns.append(
                 Pattern(
                     name=f"custom_term_{idx}",
-                    regex=f"(?i){prefix}{escaped}{suffix}",
+                    regex=f"{prefix}{escaped}{suffix}",
                     score=0.95,
                 )
             )
@@ -1095,6 +1117,7 @@ def build_analyzer(
                 supported_entity="CUSTOM_TERM",
                 patterns=custom_patterns,
                 supported_language="en",
+                global_regex_flags=re.DOTALL | re.MULTILINE | re.IGNORECASE,
             )
         )
         target_entities.append("CUSTOM_TERM")
@@ -1485,6 +1508,19 @@ def _token_match_x_span(tok: OcrToken, start: int, end: int) -> tuple[int, int]:
     x1 = tok.x if rel_start <= 0 else int(tok.x + left - margin)
     x2 = tok.x + tok.w if rel_end >= n_chars else int(round(tok.x + right + margin))
     return max(tok.x, x1), min(tok.x + tok.w, x2)
+
+
+def _slice_token_box(
+    tok: OcrToken, start: int, end: int, entity_type: str
+) -> tuple[int, int]:
+    """
+    Return horizontal (x1, x2) box extent for one overlapping OCR token.
+    High-risk entities in _WHOLE_LINE_ENTITIES preserve the full token box;
+    all other entities use tight glyph-weighted sub-line slicing.
+    """
+    if entity_type in _WHOLE_LINE_ENTITIES:
+        return tok.x, tok.x + tok.w
+    return _token_match_x_span(tok, start, end)
 
 
 def _normalize_ocr_text(text: str) -> str:
@@ -2027,7 +2063,7 @@ def _analyze_ocr_lines(
                 if not overlapping:
                     continue
 
-                spans = [_token_match_x_span(t, res.start, res.end) for t in overlapping]
+                spans = [_slice_token_box(t, res.start, res.end, res.entity_type) for t in overlapping]
                 raw_x1 = min(sp[0] for sp in spans)
                 raw_y1 = min(t.y for t in overlapping)
                 raw_x2 = max(sp[1] for sp in spans)
@@ -2267,6 +2303,7 @@ def process_video_frames_parallel(
     scene_cooldown_sec: float = 0.25,
     llm_guard: Optional[LlmPiiGuard] = None,
     tracer: Optional[object] = None,
+    static_refresh_frames: int = 120,
 ) -> tuple[list[RedactionSegment], dict[str, int], VideoMetadata]:
     """
     Stream frames from `video_path` (all frames when `no_sample=True`, or
@@ -2325,6 +2362,7 @@ def process_video_frames_parallel(
     # Static-frame reuse for no_sample mode (skips redundant OCR on unchanged frames)
     last_ocr_gray: Optional[np.ndarray] = None
     last_ocr_frame_idx: Optional[int] = None
+    consecutive_static = 0
     reused_from: list[tuple[int, float, int]] = []
 
     cached_results: dict[int, tuple[float, list[FrameDetection]]] = {}
@@ -2340,6 +2378,7 @@ def process_video_frames_parallel(
         "ocr_scale": ocr_scale,
         "entities": entities,
         "detector_version": DETECTOR_VERSION,
+        "static_refresh_frames": static_refresh_frames,
         "llm_guard": (
             f"{llm_guard.model}|{llm_guard.prompt_id}" if llm_guard is not None else None
         ),
@@ -2472,6 +2511,7 @@ def process_video_frames_parallel(
         frames_span.set_attribute("width", width)
         frames_span.set_attribute("height", height)
         frames_span.set_attribute("fps", round(fps, 4))
+        frames_span.set_attribute("static_refresh_frames", static_refresh_frames)
         with (
             ThreadPoolExecutor(max_workers=pool_max) as executor,
             Progress(
@@ -2497,15 +2537,21 @@ def process_video_frames_parallel(
                         cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
                         cv2.COLOR_BGR2GRAY,
                     )
-                    if (
+                    is_static = (
                         last_ocr_gray is not None
                         and last_ocr_frame_idx is not None
                         and _is_static_frame(last_ocr_gray, small_gray)
-                    ):
+                    )
+                    force_refresh = (
+                        static_refresh_frames > 0 and consecutive_static >= static_refresh_frames
+                    )
+                    if is_static and not force_refresh:
                         should_sample = False
+                        consecutive_static += 1
                         reused_from.append((frame_idx, timestamp, last_ocr_frame_idx))
                     else:
                         should_sample = True
+                        consecutive_static = 0
                         last_ocr_gray = small_gray
                         last_ocr_frame_idx = frame_idx
                 else:
@@ -3146,6 +3192,13 @@ def main(
         "--no-sample/--sample",
         help="Process every frame by default; pass --sample to enable keyframe sampling.",
     ),
+    static_refresh_frames: int = typer.Option(
+        120,
+        "--static-refresh-frames",
+        min=0,
+        max=3600,
+        help="Force a fresh full-frame OCR after this many consecutive static-reused frames (0 = disable).",
+    ),
     workers: int = typer.Option(
         0,
         "--workers",
@@ -3424,6 +3477,7 @@ def main(
                         use_cuda=rapidocr_cuda,
                         llm_guard=guard,
                         tracer=tracer,
+                        static_refresh_frames=static_refresh_frames,
                     )
                     metadata.output_file = str(output_video)
                 finally:
