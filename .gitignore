@@ -14,6 +14,7 @@ __pycache__/
 *_masks.json
 *_redaction_report.json
 *_redaction_checkpoint.jsonl
+*_redaction_trace.jsonl
 debug_redactions/
 
 # OS metadata

@@ -11,7 +11,7 @@ Built for educators, engineers, and developer advocates working with bilingual (
 - **FFmpeg** interval-merged solid-bar rendering (`h264_nvenc` auto-probe with `libx264` fallback) preserving original audio and resolution
 - **Google Antigravity Agent Skill** ([`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md)) for guided pre-flight checks, strict PII guardrails, **Gemini** audit JSON reasoning and multimodal `read_file` verification, and fast `--segments-json` re-rendering
 
-> **Read the engineering deep dives:** [Part 1 — Privacy-First Video PII Redaction with Google Antigravity and Gemini](docs/devto_google_developer_blog.md) · [Part 2 — Hardening after OCR, and an in-process Gemma 4 guard with Google ADK + LiteRT-LM](docs/devto_google_developer_blog_2.md)
+> **Read the engineering deep dives:** [Part 1 — Privacy-First Video PII Redaction with Google Antigravity and Gemini](docs/devto_google_developer_blog.md) ([Dev.to](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3)) · [Part 2 — Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](docs/devto_google_developer_blog_2.md)
 
 ---
 
@@ -144,7 +144,7 @@ Things to know:
 - The model must quote text exactly as it appears in the OCR line; anything else is discarded.
 - The report records `"prompt": "default"` or `"custom:<hash>"`—never the prompt text. Changing the prompt starts a fresh run instead of resuming an old checkpoint.
 
-> **Status:** the ADK adapter and pipeline wiring are tested with a stand-in engine. The actual Gemma 4 E2B weights, the GPU backend, and a Windows run have not been exercised yet, so measure recall and speed on your own recording before relying on it.
+> **Status:** `--llm-guard` (`gemma-4-E2B-it` on `litert-lm (gpu)` via Google ADK) has been verified live on Windows 11 (NVIDIA RTX A5000, `unparsed_lines: 0` across 1,191 unique OCR lines). Still measure recall and speed on your own recording and finish with the Gemini QA pass.
 
 ---
 
@@ -175,9 +175,11 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--box-color` | `#111111` | Hex color for solid redaction bars in `box` mode. |
 | `--preview-frames` | `false` | Save annotated debug PNGs (boxes + entity type/score, no raw text) into `./debug_redactions/`. |
 | `--cq` | `20` | Encoder quality (`-cq` for NVENC, `-crf` for libx264; `0`–`51`). Higher is smaller, e.g. `26` to stay under upload limits. |
-| `--llm-guard` / `--no-llm-guard` | `--no-llm-guard` | Second-pass PII check of OCR text with a small Gemma model running **in-process** on LiteRT-LM, orchestrated by Google ADK (needs `pip install google-adk litert-lm-api` and a one-time model download). Adds `LLM_PII` boxes; never removes detections; no model server or network. |
+| `--llm-guard` / `--no-llm-guard` | `--no-llm-guard` | Second-pass PII check of OCR text with a small Gemma model running **in-process** on LiteRT-LM, orchestrated by Google ADK (needs `pip install google-adk litert-lm-api litert-lm` and a one-time model download). Adds `LLM_PII` boxes; never removes detections; no model server or network. |
 | `--llm-guard-model` | `gemma-4-E2B-it` | Model ID imported with `litert-lm import`, or a path to a `.litertlm` file. |
 | `--llm-guard-prompt` | built-in policy | UTF-8 text file with your own PII policy for the guard (what to report / ignore). The output-format protocol stays fixed. Requires `--llm-guard`. |
+| `--trace` | `false` | Export privacy-safe OpenTelemetry spans (including scrubbed Google ADK spans, zero raw PII text, basenames only) to `<name>_redaction_trace.jsonl`. |
+| `--trace-output` | `<output_stem>_redaction_trace.jsonl` | Optional path for the JSONL trace file (implies `--trace`). |
 | `--segments-json` | `None` | Skip OCR/Presidio entirely and render directly from a masking JSON file (either a full report dict with `"segments"` or a JSON list of segment objects). |
 
 ### Practical PowerShell Examples
@@ -270,6 +272,7 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
 - **`<name>_redacted.mp4`** *(or `--output`)* — Encoded with `h264_nvenc` (`-preset p4 -cq 20`) or `libx264` (`-preset medium -crf 20`; change either with `--cq`), `yuv420p`, `-movflags +faststart`, copied audio (`-c:a copy`), and source container metadata/chapters stripped.
 - **`<name>_redaction_report.json`** *(saved alongside the input video)* — Privacy-safe JSON audit log recording metadata, counts, timestamps, entity types, and bounding boxes. **Raw PII text is never written to the report.**
 - **`<name>_redaction_checkpoint.jsonl`** *(saved alongside the output video during execution)* — Incremental per-frame checkpoint enabling automatic `--resume` if interrupted; removed automatically once the final report is written.
+- **`<name>_redaction_trace.jsonl`** *(only when `--trace` or `--trace-output` is passed)* — Privacy-safe local OpenTelemetry JSONL trace recording pipeline stage timings and scrubbed Google ADK spans (with raw PII text stripped and basenames only; defaults to `<output_stem>_redaction_trace.jsonl`).
 - **`./debug_redactions/`** *(only when `--preview-frames` is passed)* — Annotated PNGs (`frame_000123_t2.05s.png`) showing bounding boxes, entity types, and confidence scores.
 
 ### Audit Report Schema Example

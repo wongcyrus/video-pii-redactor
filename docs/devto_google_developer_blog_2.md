@@ -1,22 +1,20 @@
 ---
-title: "Hardening Offline Video PII Redaction: What Happens After OCR, and an In-Process Gemma 4 Guard with Google ADK + LiteRT-LM"
+title: "Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM"
+series: "Privacy-First Video PII Redaction"
 published: false
-description: "Reader questions exposed real gaps between OCR and the PII recognizers in our offline video redactor. Here is what leaked, how we fixed it, and how a small Gemma 4 model running in-process on LiteRT-LM became one more guard before Gemini's final review."
+description: "What leaked between OCR and Presidio, the post-OCR fixes, and real GPU benchmarks for an in-process Gemma 4 E2B guard built with Google ADK and LiteRT-LM."
 tags: gemini, ai, python, privacy
-cover_image: https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/cover_devto.png
+cover_image: https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/cover_devto_2.png
 ---
 
-In Part 1, *Privacy-First Video PII Redaction with Google Antigravity and Gemini*, we built a 100% offline CLI (`redact_video_pii.py`) that redacts PII from screen recordings, with Google Antigravity orchestrating the workflow and Gemini verifying the result.
+In [Part 1: Privacy-First Video PII Redaction with Google Antigravity and Gemini](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3), we built a 100% offline CLI (`redact_video_pii.py`) that redacts PII from screen recordings on local hardware, with Google Antigravity orchestrating the workflow and Gemini verifying the result.
 
-Two comments on that post deserved a better answer than a reply box:
+Two reader questions in Part 1's comments pushed us to inspect the stage **between OCR and the recognizers** much more closely:
 
-- *"410 URL-only segments out of 618?? … what if the student ID lives in that URL tho?"*
-- *"Did you find any real names or IDs that slipped through when you watched the final video back?"*
+- *"What if a student ID lives inside one of those 410 URL-only segments?"*
+- *"Did any real names or IDs slip through when watching the video back?"*
 
-So we stopped trusting hand-picked examples and tested the stage **between OCR and the recognizers** with noisy, realistic OCR output. This post is the result: what actually leaked, what we changed, and one new layer—a small Gemma 4 model running **inside the CLI process** on Google's LiteRT-LM runtime, driven by Google ADK.
-
-> [!NOTE]
-> Everything below was verified on synthetic test videos (rendered text, scrolling tables, late-appearing emails), not on the 1080p60 recording from Part 1. The Part 1 benchmark numbers have **not** been re-run with the new code.
+This post answers both directly: loosening our ID boundary so student IDs embedded inside URLs or usernames are tagged `["URL", "VTC_STUDENT_ID"]` (and therefore never dropped by a `URL`-only filter), closing four other post-OCR gaps, adding an in-process offline **Gemma 4 E2B** guard on Google's **LiteRT-LM** runtime orchestrated by **Google ADK**, and documenting the real leaks caught during Gemini `read_file` playback on an **NVIDIA RTX A5000** (`litert-lm (gpu)`).
 
 ## Table of Contents
 
@@ -25,81 +23,99 @@ So we stopped trusting hand-picked examples and tested the stage **between OCR a
 - [Gap 2: Presidio Ignores Case by Default](#gap-case)
 - [Gap 3: Text That Appears in a Still Frame](#gap-static)
 - [Gap 4: Fast Scrolling vs. the Flicker Filter](#gap-scroll)
-- [Gap 5: Whole-Line Masks](#gap-boxes)
+- [Gap 5: Whole-Line Masks vs. Glyph-Weighted Slicing](#gap-boxes)
 - [One More Guard: In-Process Gemma 4 with Google ADK + LiteRT-LM](#llm-guard)
-- [What Is Still Not Solved](#limits)
-- [The Layered Model](#layers)
+- [Real Live GPU Benchmark (RTX A5000, `--llm-guard`)](#live-benchmark)
+- [Known Limits & Hardening Fixes](#limits)
+- [The Five-Layer Defense-in-Depth Model](#layers)
+- [Try It & What's Next](#closing-cta)
 
 ***
 
 ## The Short Answers <a name="short-answers"></a>
 
-**Student ID inside a URL.** The audit filter from Part 1 only drops segments whose entity set is exactly `{URL}`, so an ID detected inside a URL survives it. The real problem was earlier: our own ID pattern, `\b2\d{8}\b`, never matched `id_212345678`, because `\b` does not fire between `_` and a digit. That was our regex, not Presidio's.
+**Student ID inside a URL.** The Part 1 audit filter only drops segments whose `entity_types` set is exactly `{"URL"}`, so any ID detected inside a URL survives. The actual bug was earlier: our own regex, `\b2\d{8}\b`, never matched `id_212345678` because `\b` does not fire between `_` and a digit. That was our pattern, not Presidio's.
 
-**Did anything slip through?** Yes—more than we expected once we looked properly. The rest of this post is the list.
+**Did anything slip through?** Yes—more than expected once we fed noisy OCR output directly to our recognizers. Below are the five gaps, how we fixed them, and real before-and-after numbers from a live GPU run.
+
+![Before and after visual comparison across three real-world detection gaps using synthetic examples: Gap 1 damaged OCR emails like alex.chanOstu.example.edu rescued from URL-only filtering, Gap 2 static-frame local text updates caught by connected-component differencing, and Gap 3 whole-line masking replaced by glyph-weighted sub-line slicing that masks ALEX CHAN while keeping MOD-101 readable.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/detection_hardening_before_after.png)
+<figcaption>Figure 1: Three post-OCR detection gaps closed in Part 2 (synthetic examples only).</figcaption>
+
+***
 
 ## Gap 1: OCR Noise Turns Emails into "URLs" <a name="gap-ocr-noise"></a>
 
-Microsoft Presidio's built-in recognizers are strict regexes written for clean text. OCR does not produce clean text. Feeding OCR-style strings to the same recognizers the CLI loads gave this:
+Microsoft Presidio's built-in recognizers expect clean text. OCR does not produce clean text. Feeding noisy OCR-style strings to the Part 1 recognizers produced this:
 
-| OCR output | Presidio result |
-| :--- | :--- |
-| `cyrus@vtc.edu.hk` | `EMAIL_ADDRESS` ✅ |
-| `cyrus @ vtc.edu.hk` (stray spaces) | only `URL` on `vtc.edu.hk` |
-| `cyrus@vtc,edu.hk` (`.` read as `,`) | only `URL` on `edu.hk` |
-| `cyrus.wongOstu.vtc.edu.hk` (`@` read as `O`) | only `URL` |
-| `cyrus＠vtc.edu.hk` (full-width `＠`) | only `URL` |
-| `localhost:8080`, `192.168.1.10:8000` | nothing |
+| OCR output (synthetic) | Presidio result (Part 1) | Part 1 URL-filter outcome |
+| :--- | :--- | :--- |
+| `alex.chan@example.edu.hk` | `EMAIL_ADDRESS` | Kept (redacted) |
+| `alex.chan @ example.edu.hk` (stray spaces) | Only `URL` on `example.edu.hk` | **Dropped (leaked!)** |
+| `alex.chan@stu,example.edu.hk` (`.` read as `,`) | Only `URL` on `example.edu.hk` | **Dropped (leaked!)** |
+| `alex.chanOstu.example.edu.hk` (`@` read as `O`) | Only `URL` | **Dropped (leaked!)** |
+| `alex.chan＠example.edu.hk` (full-width `＠`) | Only `URL` | **Dropped (leaked!)** |
+| `localhost:8080`, `192.168.1.10:8000` | Nothing | Missed |
 
-The third column is the dangerous part. Part 1 recommended dropping `URL`-only segments to restore readable browser bars. A damaged email is labelled `URL`-only—so that filter **would have un-redacted it**.
+The third column is the dangerous part: Part 1 recommended dropping `URL`-only segments to restore readable browser bars. Any damaged email labelled `URL`-only would have been **un-redacted** by that filter.
 
-This is not really a Presidio weakness: `name @ domain` is not a valid email address. The noise has to be absorbed between OCR and Presidio. The CLI now does three things there:
+The fix absorbs OCR noise between OCR and Presidio:
 
-1. **Folds full-width characters** to ASCII, one-for-one so character offsets still map back to OCR boxes.
-2. **Adds OCR-tolerant recognizers** that report under the standard entity types: emails with stray spaces or commas, `@` misread as `O`/`Q`/`©`, `localhost` and IPv4 URLs, and Hong Kong phone numbers.
-3. **Loosens the ID boundary** to digits only, and accepts one or two confusable characters:
+1. **Folds full-width characters** to ASCII one-for-one so character offsets still map cleanly back to OCR boxes.
+2. **Adds OCR-tolerant recognizers** under standard entity types:
+   - `OcrTolerantEmailRecognizer`: matches stray spaces and commas before subdomains or TLDs (`alex.chan@stu,example.edu.hk`, `alex.chan@stu. example.edu.hk`, `alex. chan@example.edu.hk`).
+   - `OcrMisreadAtEmailRecognizer`: handles `@` misread as `O`, `Q`, `©`, or `®`. For `O`/`Q` misreads, it requires either structured local-part punctuation/digits or a known mail/edu domain suffix so camelCase hosts like `devOps.example.com` and `stackOverflow.com` stay `URL`-only instead of becoming false-positive emails.
+   - `LocalAndSchemeUrlRecognizer`: catches `localhost`, RFC1918/loopback IPs (even with a trailing sentence period like `192.168.1.10.`), and IPv4 URLs with a `:port` or `/path`—without flagging bare software versions like `1.22.0.1`.
+   - `HkPhoneRecognizer`: handles `(852)` country codes, compact 8-digit numbers with phone context, and labeled numbers like `Tel: 91234567` or `電話：9123 4567` directly at score `0.75`.
+3. **Loosens the ID boundary** to digits only, allows optional leading `s`/`S` prefixes (matching `s2l2345678`), enforces case-sensitivity so lowercase `xx123456x` does not match masked `XX123456X`, and accepts 1–2 OCR-confusable characters:
 
 ```python
 Pattern(name="vtc_student_id", regex=r"(?<!\d)2\d{8}(?!\d)", score=0.85),
 Pattern(
-    name="vtc_student_id_ocr_confusable",   # 2l2345678, 2O2345678
-    regex=r"(?<![A-Za-z0-9])2(?=\d*[OolI]\d*[OolI]?\d*(?![A-Za-z0-9]))[\dOolI]{8}(?![A-Za-z0-9])",
+    name="vtc_student_id_ocr_confusable",  # e.g., 2l2345678, 2O2345678, s2l2345678
+    regex=r"(?<![A-Za-z0-9])[sS]?2(?=\d*[OolI]\d*[OolI]?\d*(?![A-Za-z0-9]))[\dOolI]{8}(?![A-Za-z0-9])",
     score=0.6,
 ),
 ```
 
-OCR also drops spaces inside table cells. On our test table RapidOCR returned `WONGSiuMing`, `LAMHoi Yee`, and `LEE KaYan` for names that were clearly spaced on screen, so the name patterns now accept glued forms too.
+RapidOCR also collapses spaces inside dense table cells, returning glued forms like `WONGSiuMing` or `LAMHoi Yee`. The Romanized name patterns now cover glued variants while guarding short IT-adjacent surnames (`NGModule`, `WANPort`, `LOGin`, `IP Address`).
+
+***
 
 ## Gap 2: Presidio Ignores Case by Default <a name="gap-case"></a>
 
-Part 1 said the romanized-name pattern matched uppercase surnames with "no `(?i)` flag". That was wrong. `PatternRecognizer` applies `re.IGNORECASE` unless told otherwise, so a surname list containing `SO`, `MA`, `LEE`, and `HONG` matched ordinary prose:
+Part 1 stated that `HK_ROMANIZED_NAME` matched uppercase surnames with "no `(?i)` flag." That was actually a bug in our assumption: Presidio's `PatternRecognizer` enables `re.IGNORECASE` by default unless you override `global_regex_flags`. That caused common words matching surnames (`SO`, `MA`, `LEE`, `HONG`) to trigger on ordinary prose:
 
-| Text | Before | After |
+| Text | Before (Part 1) | After (Part 2) |
 | :--- | :--- | :--- |
 | `so much time left` | `HK_ROMANIZED_NAME` | — |
-| `Hong Kong Institute` | `HK_ROMANIZED_NAME` | — |
-| `CHAN Tai-man` | only `CHAN Tai` boxed | whole name |
-| `CHAN, Tai Man` / `Tai Man CHAN` | missed | matched |
+| `Hong Kong Institute` / `Hong-Kong Polytechnic` | `HK_ROMANIZED_NAME` | — |
+| `Sun Microsystems is a company` | `HK_ROMANIZED_NAME` | — |
+| `IP Address` / `Local IP` / `IPConfig` | `HK_ROMANIZED_NAME` | — |
+| `CHAN Tai-man` | Only `CHAN Tai` boxed | Whole name |
+| `CHAN, Tai Man` / `Tai Man CHAN` | Missed | Matched |
 
-The fix is one argument, plus patterns for the forms that were missed:
+The fix passes explicit case-sensitive flags, tightens the second given-name match to require uppercase after whitespace (`(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}`) so trailing lowercase words like `"is"` in `"CHAN Tai is present"` are excluded, and handles double-space/hyphenated `"Hong Kong"` lookbehinds:
 
 ```python
 PatternRecognizer(
     supported_entity="HK_ROMANIZED_NAME",
     patterns=hk_name_patterns,
-    global_regex_flags=re.DOTALL | re.MULTILINE,   # no IGNORECASE
+    supported_language="en",
+    global_regex_flags=re.DOTALL | re.MULTILINE,  # no IGNORECASE
 )
 ```
 
-Title-case names such as `Chan Tai Man` are still matched, but surnames that are also English words (`Sun`, `Law`, `So`) need two given names, so `Sun Microsystems` and `Law School` stay visible.
+Surnames that double as English words (`Sun`, `Law`, `So`, `IP`) require two given names in Title Case, keeping phrases like `Sun Microsystems`, `Law School`, and `IP Address` clean.
+
+***
 
 ## Gap 3: Text That Appears in a Still Frame <a name="gap-static"></a>
 
-Static-frame reuse is what made Part 1 fast: skip OCR when the 320×180 thumbnail differs from the last OCR'd frame by a mean of less than `0.25`.
+Static-frame reuse made Part 1 fast by skipping OCR whenever a `320×180` thumbnail differed from the last OCR'd frame by a mean of less than `0.25`.
 
-We measured what a newly shown email does to that mean on a synthetic 1080p frame: about **`0.07`**. A typed email, an autocomplete dropdown, or a tooltip therefore counted as "unchanged", and the stale detections were reused until something else on screen moved.
+On a synthetic 1080p frame, however, a newly typed email changes that global mean by only **`0.07`**. An autocomplete dropdown, toast notification, or single-cell edit stayed below `0.25` and silently reused stale detections.
 
-The check now also looks for **text-shaped local changes**, while still ignoring the mouse cursor:
+`_is_static_frame()` now adds a **text-shaped local change check** while still ignoring blinking carets and small mouse cursors:
 
 ```python
 def _is_static_frame(prev_gray, curr_gray) -> bool:
@@ -117,162 +133,163 @@ def _is_static_frame(prev_gray, curr_gray) -> bool:
     return True                                   # cursor/caret-sized changes only
 ```
 
-On synthetic frames, a new email, a name plus ID, and even a five-character name trigger OCR; a moving cursor and a blinking caret do not. How much this costs in OCR time on a real recording is not measured yet.
+On our live 23.45s clip (`1,407` frames), this check caught **`100` extra frames** with local text updates—moving skipped static frames from `1,224` (`87.0%`) to `1,124` (`79.9%`).
+
+***
 
 ## Gap 4: Fast Scrolling vs. the Flicker Filter <a name="gap-scroll"></a>
 
-Part 1 dropped any merged segment shorter than `2.5 / fps` seconds as OCR flicker. But a line that scrolls faster than the merge tolerance produces exactly **one short box per frame**, and every one of them was dropped:
+Part 1 dropped any merged segment shorter than `2.5 / fps` seconds as OCR flicker. A line scrolling faster than the merge tolerance generates **one short box per frame**, so the old filter silently deleted all of them:
 
-| Single line scrolling at | Frames covered before | After |
+| Single line scrolling at | Frames covered (Part 1) | After (Part 2) |
 | :--- | :---: | :---: |
 | 4 px/frame | 12 / 12 | 12 / 12 |
 | 12 px/frame | **0 / 12** | 12 / 12 |
 | 17 px/frame | **0 / 12** | 12 / 12 |
 | 60 px/frame | **0 / 12** | 12 / 12 |
 
-The filter now drops a short segment only when it is **isolated**. If a similar-sized box of the same entity type exists in an adjacent frame, it is part of a moving run and is kept.
+`_drop_isolated_flicker()` now drops a short segment only when it is truly **isolated**—comparing against neighboring segments within `max_time_gap_sec = 0.10s` (up to 6 frames at 60 fps), using a `prefix_max_end` backward scan so long preceding segments are never skipped, excluding same-timestamp short pairs, and requiring spatial proximity (horizontal overlap or center distance `<= 250 px` on both axes) so unrelated opposite-corner hallucinations cannot keep each other alive.
 
-## Gap 5: Whole-Line Masks <a name="gap-boxes"></a>
+***
 
-RapidOCR returns one box per text line. Mapping a match to "every OCR token it overlaps" therefore blacked out the whole line, which is a large part of why the `URL` segments in Part 1 hid so much UI.
+## Gap 5: Whole-Line Masks vs. Glyph-Weighted Slicing <a name="gap-boxes"></a>
 
-Boxes are now cut to the matched characters, estimated from per-glyph width weights, and widened by a safety margin so estimation error can only over-redact. On the test video, `Name: CHAN Tai-man   Student ID: 212345678   Status: Present` now keeps `Status: Present` readable while the name and ID are covered.
+RapidOCR returns one bounding box per visual text line. Mapping a match to every overlapping OCR token therefore blacked out the entire line—explaining why `URL` and name boxes hid so much neighboring UI in Part 1.
 
-One trade-off to be honest about: whole-line masks sometimes hid a name the patterns had missed, simply because an ID on the same line was detected. Tight boxes remove that accidental protection, which is one reason the next layer exists.
+Sub-line slicing now estimates `x` and `w` from per-glyph width weights and widens the slice by a safety margin to reduce the risk of under-redacting proportional fonts. On synthetic test frames, `Name: CHAN Tai-man   Course: MOD-101   Status: Present` keeps `Course: MOD-101` and `Status: Present` readable while covering `CHAN Tai-man`.
+
+> [!NOTE]
+> Whole-line masks occasionally gave accidental protection—hiding a missed name simply because a student ID appeared on the same line. Tighter boxes trade away that accident, which makes the next layer especially valuable.
+
+***
 
 ## One More Guard: In-Process Gemma 4 with Google ADK + LiteRT-LM <a name="llm-guard"></a>
 
-Patterns only find what they have a pattern for. A reviewer's name in a sentence, or a username in parentheses, has no pattern. `--llm-guard` adds a second pass over the OCR text with **Gemma 4 E2B**.
+Patterns only catch what they have a pattern for. Passing `--llm-guard` adds a second local recall pass over OCR text using **Gemma 4 E2B** running **inside the CLI process** on **LiteRT-LM** (Google AI Edge), orchestrated by **Google ADK**—with no model server, no extra process, and no network traffic.
 
-The design goal was to stay self-contained on Google's runtime stack: no model server, no extra process, no network. The model runs inside the CLI process on **LiteRT-LM** (Google AI Edge), and **Google ADK** orchestrates it. ADK for Python talks to LiteRT-LM through a local server by default, so the CLI ships a small `BaseLlm` adapter that calls the engine directly:
+Because ADK talks to LiteRT-LM via a local server by default, `redact_video_pii.py` includes a lightweight `BaseLlm` adapter that invokes the engine directly:
 
-```python
-engine = litert_lm.Engine(str(model_path), backend=litert_lm.Backend.GPU())  # auto, CPU fallback
-response_format = litert_lm.ResponseFormat.json(_GUARD_JSON_SCHEMA)   # constrained decoding
-
-class LiteRtLmLlm(BaseLlm):
-    async def generate_content_async(self, llm_request, stream=False):
-        ...
-        reply = await asyncio.to_thread(_generate, system_text, user_text)
-        yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=reply)]))
-
-agent = LlmAgent(
-    name="pii_guard",
-    model=LiteRtLmLlm(model=model_path.name),
-    instruction=f"{policy}\n\n{_LLM_GUARD_PROTOCOL}",   # your policy + fixed protocol
-    include_contents="none",
-)
-runner = InMemoryRunner(agent=agent, app_name="video_pii_guard")
+```mermaid
+flowchart LR
+    A["OCR Line"] --> B["Normalize & Length Check (CJK>=2, ASCII>=3)"]
+    B --> C{"In-Memory Cache?"}
+    C -->|Hit| H["Reuse Spans"]
+    C -->|Miss| D["Batch of 16 Lines"]
+    D --> E["ADK LlmAgent (callable instruction)"]
+    E --> F["LiteRtLmLlm (BaseLlm Adapter)"]
+    F --> G["LiteRT-LM Engine (LL_GUIDANCE JSON)"]
+    G -.->|Runtime/Parse Error| D2["Bisect Batch (unparsed_lines at size 1)"]
+    G --> I["Substring & Word-Boundary Verify"]
+    I --> J["Additive LLM_PII Box (Never Un-Redacts)"]
 ```
 
-Five rules keep the guard consistent with the rest of the pipeline:
+### Two Real Engineering Lessons from `litert-lm 0.21.0` & Google ADK
 
-- **In-process and offline.** The model is a local `.litertlm` file. There is no URL to misconfigure.
-- **Additive only.** Findings become extra `LLM_PII` boxes. The model can never remove a regex or Presidio detection, so a wrong answer—or instructions hidden in on-screen text—cannot un-redact anything.
-- **Quoted, then verified.** The model must quote the exact substring. Anything not found in the OCR line is discarded. LiteRT-LM's constrained decoding keeps the answer to a fixed JSON shape.
-- **No backend to choose.** When the pipeline has already detected an NVIDIA GPU (the same signal used for CUDA OCR and NVENC), the guard opens the LiteRT-LM GPU backend, proves it with one tiny generation, and falls back to CPU if anything fails.
-- **Cached per unique line.** Screen recordings repeat the same lines for thousands of frames, so each distinct line is sent once, in batches of 16.
+Running the real weights live immediately caught two subtle integration pitfalls worth sharing:
 
-### Configuring the prompt
+1. **Constrained decoding & thinking config in `litert-lm 0.21.0`:** Calling `conversation.send_message(..., response_format=...)` raises `ValueError: response_format cannot be used unless constrained_decoding_config with LL_GUIDANCE provider is set in create_conversation`. Enabling `ConstrainedDecodingConfig(enable=True, provider=LL_GUIDANCE)` and disabling reasoning tokens via `ThinkingConfig(enable_thinking=False)` fixed the crash cleanly—and not swallowing `(ValueError, TypeError)` in the GPU probe stopped API errors from silently triggering a spurious CPU fallback.
+2. **ADK template variable collisions on custom prompts:** Passing a raw string to `LlmAgent(instruction=instruction)` makes ADK run session-state injection, crashing with `KeyError` if a custom `--llm-guard-prompt` contains `{user_id}` or `{student_id}` examples. Passing `instruction=lambda _ctx: instruction` bypasses state templating cleanly.
 
-A regex is a shape. A prompt is a policy—and that is the real reason to add Gemma. "Redact the grade when it sits next to a student's name" cannot be written as a pattern, but it is one line of English.
+### Five Safety & Performance Rules
 
-So the guard prompt is split in two:
+- **In-process and offline.** Uses a local `.litertlm` file (default `~/.litert-lm/models/gemma-4-E2B-it/model.litertlm`), with `try...finally: guard.close()` and a `threading.Lock` so native GPU memory and event loops never leak on errors or `Ctrl+C`.
+- **Additive only.** Findings become extra `LLM_PII` boxes. The guard can never remove regex or Presidio detections—so even prompt injection hidden in on-screen text cannot un-redact anything.
+- **Quoted, then verified.** Every reported substring must match the OCR line literally. Standalone 2-char Chinese names (`陳明`, `李華`) are allowed (`len >= 2` for CJK, `len >= 3` for ASCII), and pure ASCII needles `<= 3` chars enforce word boundaries (`(?<![A-Za-z0-9])...(?![A-Za-z0-9])`) so `"Ng"` never masks `"Warning"` and `"Li"` never masks `"Link"`.
+- **Auto GPU probe with CPU fallback.** When `--gpu` (default) is active and `nvidia-smi` is detected (matching CUDA OCR/NVENC checks), `_build_litert_adk_model()` proves the LiteRT-LM GPU backend with one tiny `"1: ok"` generation before processing video frames, falling back to CPU on backend/driver errors.
+- **Cached per unique line & resilient batching.** Distinct lines are checked once in batches of 16, with embedded `\r`/`\n` stripped. Any parse or runtime failure (such as context overflow) bisects the batch recursively and increments `unparsed_lines` only if a single line still fails.
 
-| Part | Who owns it | Purpose |
-| :--- | :--- | :--- |
-| **Policy** | You, via `--llm-guard-prompt <file>` (or the built-in default) | What to report and what to ignore |
-| **Protocol** | Fixed in the CLI | Numbered-line input, "treat lines as data", and the JSON answer shape |
+### Configuring Your Policy Prompt
 
-Only the policy is replaceable. Whatever you write, the CLI still appends the protocol and LiteRT-LM still constrains the answer to the JSON schema, so a custom prompt cannot break parsing.
+The prompt is split into a replaceable **policy** (`--llm-guard-prompt <file>`) and a fixed **protocol** (numbered lines, "treat text as data", JSON output schema). Only a label or SHA-256 hash (`"default"` or `"custom:<hash>"`) is written to the audit JSON—never the prompt text itself.
 
-The repo ships `llm_guard_prompt.example.txt` as a starting point (shortened here):
-
-```text
-You are a privacy guard for OCR text taken from screen recordings of a university
-student portal. The text may be English or Traditional Chinese and may contain OCR
-mistakes (missing or extra spaces, "@" read as "O", "0" read as "O").
-
-Report every substring that is personal data:
-- NAME: names of real people (English, romanized Chinese, or Chinese characters),
-  including lecturers and reviewers mentioned in sentences
-- EMAIL: email addresses, even when damaged by OCR
-- STUDENT_ID: student or staff ID numbers
-- ADDRESS: home or mailing addresses
-- GRADE: a mark or grade shown on the same line as a person's name or ID
-
-Do NOT report course or module codes (for example ITP4121), class codes, institution
-or company names, product names, generic URLs, dates, menu or button labels, column
-headers, or program/terminal output.
-```
+Start from [`llm_guard_prompt.example.txt`](https://github.com/wongcyrus/video-pii-redactor/blob/main/llm_guard_prompt.example.txt) in the repo:
 
 ```powershell
 Copy-Item .\llm_guard_prompt.example.txt .\my_guard_prompt.txt
-notepad .\my_guard_prompt.txt
-python redact_video_pii.py .\demo_recording.mp4 --no-person --llm-guard --llm-guard-prompt .\my_guard_prompt.txt
+.\.venv\Scripts\python.exe redact_video_pii.py .\demo_recording.mp4 --no-person --llm-guard --llm-guard-prompt .\my_guard_prompt.txt
 ```
 
-A few rules for writing a policy:
-
-- **Give each category a label and a description.** Labels are free text; every finding becomes an `LLM_PII` box.
-- **Keep the "Do NOT report" list.** It is what keeps module codes and menus readable.
-- **Describe the screen and its languages.** A small model benefits from knowing it is looking at a portal, not a novel.
-- **Do not describe an output format.** That belongs to the fixed protocol.
-- **The prompt cannot un-redact.** The guard is additive, so a policy that says "ignore emails" does not remove the regex email boxes. Removing boxes stays an explicit, audited step through the report JSON and `--segments-json`.
-- **The prompt is never written to the report.** The audit JSON records `"prompt": "default"` or `"custom:<hash>"`, and a changed prompt starts a fresh run instead of resuming an old checkpoint.
-
-### Setup
-
-Setup is a one-time download (Python 3.11+; `litert-lm-api` ships prebuilt wheels for Windows x64/ARM64, Linux, and macOS):
+### One-Time Setup (Python 3.11+)
 
 ```powershell
-python -m pip install google-adk litert-lm-api litert-lm
-litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm gemma-4-E2B-it
+.\.venv\Scripts\python.exe -m pip install google-adk litert-lm-api litert-lm
+.\.venv\Scripts\litert-lm.exe import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm gemma-4-E2B-it
 
-python redact_video_pii.py .\demo_recording.mp4 --no-person --llm-guard
+.\.venv\Scripts\python.exe redact_video_pii.py .\demo_recording.mp4 --no-person --llm-guard
 ```
 
-The audit report gains an `llm_guard` block, still with zero raw text:
+***
+
+## Real Live GPU Benchmark (RTX A5000, `--llm-guard`) <a name="live-benchmark"></a>
+
+We ran the updated pipeline live on an anonymized **`23.45s` (`1,407` frames @ `1080p60`)** demo recording on a Windows 11 workstation with an **NVIDIA RTX A5000**, using `--llm-guard` with **zero `--custom-terms`** and **no `--no-person`** flag to measure raw out-of-the-box recall:
+
+```text
+LLM Guard: gemma-4-E2B-it via Google ADK on LiteRT-LM (gpu, in-process, prompt: default)
+```
+
+| Metric (Same 23.45s 1080p60 Clip) | Part 1 Automated | Part 2 (`--llm-guard`, GPU) | Delta |
+| :--- | ---: | ---: | :--- |
+| Static frames skipped | `1,224` | `1,124` | `+100` local-text frames checked |
+| `PHONE_NUMBER` raw detections | `1` | **`151`** (`18` merged) | Caught labeled & formatted phones |
+| `EMAIL_ADDRESS` raw detections | `422` | **`479`** | Rescued OCR-damaged emails |
+| `HK_ROMANIZED_NAME` raw detections | `691` | **`393`** | Fewer false positives; 0 logo boxes |
+| `LLM_PII` raw detections (no `--custom-terms`) | — | **`1,276`** (`91` merged, `61` `LLM_PII`-only) | Caught names via Gemma 4 E2B |
+| `VTC_STUDENT_ID` surviving segments | `1` | **`0`** | 1 raw flicker hit dropped cleanly |
+| Total wall time (1,407 frames, GPU) | — | **`6m 27s`** (`6m 16s` OCR+Gemma, `3s` NVENC) | `387.08s` total |
+
+The `llm_guard` block written directly into the privacy-safe `AuditReport` JSON:
 
 ```json
 "llm_guard": {
   "model": "gemma-4-E2B-it",
   "runtime": "litert-lm (gpu)",
   "prompt": "default",
-  "unique_lines_checked": 1342,
-  "spans_found": 17,
+  "unique_lines_checked": 1191,
+  "spans_found": 228,
   "unparsed_lines": 0
 }
 ```
 
-*(Illustrative values.)*
+**100% constrained-JSON parse success (`unparsed_lines: 0`) across `1,191` unique OCR lines.**
 
-> [!WARNING]
-> The ADK adapter, batching, caching, and report wiring are tested end to end with a stand-in engine, and the real LiteRT-LM runtime was loaded and exercised up to model loading. We have **not** yet run the actual Gemma 4 E2B weights through it, or run the guard on Windows, so its recall, false-positive rate, and speed on real recordings are unmeasured. The guard picks the GPU backend automatically when an NVIDIA GPU is detected and falls back to CPU if it fails.
+> [!IMPORTANT]
+> **Why Layer 5 (Gemini multimodal `read_file`) still matters:** On our live run, Gemma 4 E2B caught the presenter's names, emails, and phones with zero `--custom-terms` and left institution logos clean. However, glyph-weighted sub-line slicing left the last 4 characters of a name visible next to an institution tag on two frames (`00:07` and `00:20`), and running without `--no-person` created expected `PERSON`/`URL`/`LLM_PII` false positives on browser prose. Direct Gemini `read_file` verification spotted both immediately, and `--segments-json` re-rendered the spotless **42-segment** final video in **`3 seconds`** while **preserving `ocr_languages` and the `llm_guard` stats block** in the audit report.
 
-## What Is Still Not Solved <a name="limits"></a>
+***
 
-On a synthetic scrolling table, a leak check (OCR the *redacted* output and run the recognizers again) found **11** readable PII hits across five sampled frames with the Part 1 code and **1** with the current code.
+## Known Limits & Hardening Fixes <a name="limits"></a>
 
-That last one is instructive: an email on a row clipped by the bottom edge of the frame. A human can read it; the OCR engine returned nothing for it. No pattern, and no LLM reading OCR text, can catch text that OCR never produced.
+### Still Open
 
-Other known limits:
+- **Text OCR never emits:** On a synthetic scrolling table leak check (OCR the redacted output and re-run recognizers), readable leaks dropped from **11** (Part 1) to **1** (Part 2). That final hit was an email clipped at the bottom edge of the frame where OCR emitted nothing—no regex or text-only LLM can catch characters OCR never produced.
+- **Mixed-case edge cases:** Words starting with an uppercase surname (`MAKEfile`) can still trigger a Romanized name match.
+- **Audio track:** Audio is stream-copied unchanged, so spoken PII stays in the output.
+- **Out-of-the-box speed:** Running Gemma 4 E2B on `1,191` unique lines took ~6 minutes for a 23.45s clip containing dense web prose; passing `--no-person` or filtering noisy browser frames speeds up real portal runs.
 
-- Mixed-case words that start with a surname (`MAKEfile`) and camel-case hosts (`myOrg.example.com`) are over-redacted.
-- Audio is copied unchanged, so spoken PII stays in the output.
-- Container metadata is now stripped from the output (`-map_metadata -1 -map_chapters -1`).
-- `--cq` now exists, so the `-cq 26` advice from Part 1 is a flag instead of a code edit.
+### Other Hardening Fixes Shipped in Part 2
 
-## The Layered Model <a name="layers"></a>
+- **Metadata & chapter stripping:** Both FFmpeg render branches now pass `-map_metadata -1 -map_metadata:s -1 -map_chapters -1` (and `-movflags +faststart` on the zero-segment copy path).
+- **Quality control flag (`--cq`):** The `-cq 26` tip from Part 1 is now a first-class CLI flag instead of a source edit.
+- **Safer `--segments-json` behavior:** Combining `--segments-json` with `--llm-guard` is rejected with a clear `BadParameter`, and re-rendering from a report JSON preserves existing `llm_guard` and `ocr_languages` metadata.
 
-No single local detector is perfect, so the pipeline is now explicitly layered:
+***
 
-1. **OCR** (RapidOCR / Tesseract) with text-aware static-frame reuse.
-2. **OCR-tolerant patterns + Microsoft Presidio** for emails, IDs, phones, URLs, and names.
-3. **Optional in-process Gemma 4 guard** (Google ADK + LiteRT-LM) for what patterns cannot describe.
-4. **Privacy-safe audit JSON**, reviewed by Gemma's bigger sibling: Gemini in Antigravity.
-5. **Gemini's multimodal review of the redacted video**—always the last step—followed by a fast `--segments-json` re-render for anything it finds.
+## The Five-Layer Defense-in-Depth Model <a name="layers"></a>
 
-Layers 1–3 never send a pixel or a character off the machine. Layers 4–5 only ever see metadata and the already-redacted video. That split, not any one detector, is what makes the workflow privacy-first.
+No single local detector catches everything, so the pipeline now composes five explicit layers:
 
-Thanks to the readers whose questions started this. Keep asking the awkward ones.
+![Five-layer defense-in-depth architecture diagram showing a green dashed 100% local offline execution boundary containing Layer 1 Frame and OCR Gate, Layer 2 Hardened Presidio Rules, and Layer 3 In-Process Gemma 4 E2B Guard via Google ADK BaseLlm and LiteRT-LM LL_GUIDANCE constrained JSON, feeding FFmpeg encoding and a blue dashed verification boundary containing Layer 4 Privacy-Safe Audit JSON with llm_guard stats and Layer 5 Gemini Multimodal QA with a red dashed segments-json fast re-render loop back to FFmpeg.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/defense_in_depth_part2.png)
+<figcaption>Figure 2: Five-layer defense-in-depth stack separating on-device detection (Layers 1–3) from metadata-only audit and Gemini video QA (Layers 4–5).</figcaption>
+
+Layers 1–3 never send a pixel or a character of OCR text off your machine. Layers 4–5 see only the privacy-safe `AuditReport` JSON and the already-redacted `.mp4`.
+
+***
+
+## Try It & What's Next <a name="closing-cta"></a>
+
+Explore the full source code, copy [`llm_guard_prompt.example.txt`](https://github.com/wongcyrus/video-pii-redactor/blob/main/llm_guard_prompt.example.txt), and adapt the in-process Google ADK `BaseLlm` + LiteRT-LM pattern to your own privacy-sensitive local workflows in the repository: **[wongcyrus/video-pii-redactor](https://github.com/wongcyrus/video-pii-redactor)**.
+
+**Coming in Part 3:** Adding privacy-safe **OpenTelemetry** tracing across the local pipeline and Google ADK spans—so you can profile frame reuse, OCR, and Gemma 4 E2B batch latencies without ever capturing a single character of raw PII in your trace logs.
+
+Thanks to the readers whose sharp questions drove every fix in this post!

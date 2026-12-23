@@ -1,5 +1,6 @@
 ---
 title: "Privacy-First Video PII Redaction with Google Antigravity and Gemini"
+series: "Privacy-First Video PII Redaction"
 published: false
 description: "How to pair Google Antigravity Agent Skills and Gemini audit/multimodal verification with a 100% offline Python CLI to redact PII from 1080p60 screen recordings locally."
 tags: gemini, ai, python, privacy

@@ -3,9 +3,11 @@
 redact_video_pii.py — Zero-cloud, 100% offline Video PII Redactor for Windows 11.
 
 Detects and redacts Personally Identifiable Information (PII) in recorded .mp4
-screen captures using OpenCV scene-change sampling, Tesseract OCR (eng + chi_tra),
-Microsoft Presidio (built-in + custom HK/VTC recognizers), and FFmpeg with
-NVIDIA NVENC hardware acceleration (fallback to libx264).
+screen captures using OpenCV frame streaming/sampling, RapidOCR (PaddleOCR ONNX,
+with automatic CUDA GPU or CPU fallback) or Tesseract OCR (eng + chi_tra),
+Microsoft Presidio (built-in + custom HK/VTC recognizers), an optional in-process
+Gemma guard (Google ADK + LiteRT-LM), and FFmpeg with NVIDIA NVENC hardware
+acceleration (fallback to libx264).
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import tempfile
 import unicodedata
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,6 +62,8 @@ from rich.progress import (
 # Force offline behavior for HuggingFace/spaCy ecosystem if present
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+# Ensure Google ADK never captures raw OCR lines or prompts into telemetry spans
+os.environ.setdefault("ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS", "false")
 
 app = typer.Typer(
     name="redact-video-pii",
@@ -66,6 +71,250 @@ app = typer.Typer(
     add_completion=False,
 )
 console = Console()
+
+
+# ---------------------------------------------------------------------------
+# Privacy-Safe Offline OpenTelemetry Tracing
+# ---------------------------------------------------------------------------
+
+_TRACE_SCRUB_SUBSTRINGS = (
+    "prompt",
+    "completion",
+    "content",
+    "message",
+    "request",
+    "response",
+    "body",
+    "ocr_text",
+    "input_text",
+)
+_TRACE_SCRUB_PREFIXES = (
+    "gen_ai.prompt",
+    "gen_ai.completion",
+    "gcp.vertex.agent.llm_",
+)
+_TRACE_LOCAL_PATH_RE = re.compile(
+    r"(?i)(?:[a-z]:[\\/](?:users|home)[\\/][^\s\"']+|/(?:users|home)/[^\s\"']+)"
+)
+
+
+def _should_scrub_trace_key(key: str) -> bool:
+    lk = key.lower()
+    if any(lk.startswith(pfx) for pfx in _TRACE_SCRUB_PREFIXES):
+        return True
+    return any(sub in lk for sub in _TRACE_SCRUB_SUBSTRINGS)
+
+
+def _scrub_trace_paths(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(0).rstrip(".,;:)")
+        name = Path(raw.replace("\\", "/")).name
+        return name if name else "<path>"
+
+    return _TRACE_LOCAL_PATH_RE.sub(_replace, text)
+
+
+def _sanitize_trace_value(value: object) -> object:
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    if isinstance(value, str):
+        return _scrub_trace_paths(value)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_trace_value(v) for v in value]
+    return _scrub_trace_paths(str(value))
+
+
+def _scrub_trace_attributes(attrs: object) -> dict[str, object]:
+    if not attrs:
+        return {}
+    clean: dict[str, object] = {}
+    items = attrs.items() if hasattr(attrs, "items") else []
+    for k, v in items:
+        key = str(k)
+        if _should_scrub_trace_key(key):
+            continue
+        clean[key] = _sanitize_trace_value(v)
+    return clean
+
+
+class _NoOpSpan:
+    def set_attribute(self, key: str, value: object) -> None:
+        pass
+
+    def set_attributes(self, attributes: dict[str, object]) -> None:
+        pass
+
+    def end(self, end_time: Optional[int] = None) -> None:
+        pass
+
+    def __enter__(self) -> "_NoOpSpan":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        pass
+
+
+class _NoOpTracer:
+    def start_as_current_span(self, name: str, **kwargs) -> _NoOpSpan:
+        return _NoOpSpan()
+
+    def start_span(self, name: str, **kwargs) -> _NoOpSpan:
+        return _NoOpSpan()
+
+
+_NOOP_TRACER = _NoOpTracer()
+
+
+@contextmanager
+def _trace_session(enabled: bool, trace_path: Optional[Path]):
+    """
+    Configure a privacy-safe local JSONL OpenTelemetry TracerProvider when enabled.
+    Yields (tracer, effective_trace_path). Never sends telemetry over the network and
+    falls back to a no-op tracer with a warning if opentelemetry-sdk is missing.
+    """
+    if not enabled or trace_path is None:
+        yield _NOOP_TRACER, None
+        return
+
+    # Force ADK / GenAI content capture off before any ADK agent execution
+    os.environ["ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS"] = "false"
+    os.environ["OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"] = "false"
+
+    try:
+        from opentelemetry import trace as otel_trace
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+        from opentelemetry.sdk.trace.export import (
+            SimpleSpanProcessor,
+            SpanExporter,
+            SpanExportResult,
+        )
+    except ImportError:
+        console.print(
+            "[yellow]Warning:[/yellow] --trace requires OpenTelemetry packages. "
+            "Install with: python -m pip install opentelemetry-api opentelemetry-sdk. "
+            "Continuing without tracing."
+        )
+        yield _NOOP_TRACER, None
+        return
+
+    class PrivacyScrubSpanProcessor(SpanProcessor):
+        """Strip prompt/content/message/path attributes before downstream processors run."""
+
+        def on_start(self, span, parent_context=None) -> None:
+            pass
+
+        def on_end(self, span) -> None:
+            attrs = getattr(span, "_attributes", None)
+            if attrs is None:
+                return
+            try:
+                keys_to_drop = [k for k in list(attrs.keys()) if _should_scrub_trace_key(str(k))]
+                for k in keys_to_drop:
+                    if hasattr(attrs, "_dict"):
+                        attrs._dict.pop(k, None)
+                    elif hasattr(attrs, "pop"):
+                        attrs.pop(k, None)
+                # Also scrub local user/home paths from remaining string attributes
+                target = getattr(attrs, "_dict", attrs)
+                if isinstance(target, dict):
+                    for k, v in list(target.items()):
+                        if isinstance(v, str):
+                            target[k] = _scrub_trace_paths(v)
+            except (AttributeError, TypeError):
+                pass
+
+        def shutdown(self) -> None:
+            pass
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return True
+
+    class JsonlSpanExporter(SpanExporter):
+        """Write one privacy-scrubbed JSON object per completed span to a local JSONL file."""
+
+        def __init__(self, out_path: Path) -> None:
+            self._out_path = out_path
+            self._out_path.parent.mkdir(parents=True, exist_ok=True)
+            self._lock = threading.Lock()
+            self._fh = self._out_path.open("w", encoding="utf-8")
+
+        def export(self, spans) -> SpanExportResult:
+            with self._lock:
+                if self._fh.closed:
+                    return SpanExportResult.FAILURE
+                for span in spans:
+                    ctx = span.get_span_context()
+                    parent = span.parent
+                    start_ns = span.start_time
+                    end_ns = span.end_time
+                    dur_ms = (
+                        round((end_ns - start_ns) / 1_000_000.0, 3)
+                        if start_ns is not None and end_ns is not None
+                        else 0.0
+                    )
+                    record = {
+                        "trace_id": f"{ctx.trace_id:032x}",
+                        "span_id": f"{ctx.span_id:016x}",
+                        "parent_span_id": f"{parent.span_id:016x}" if parent else None,
+                        "name": _scrub_trace_paths(span.name),
+                        "start_time_ns": start_ns,
+                        "end_time_ns": end_ns,
+                        "duration_ms": dur_ms,
+                        "status": span.status.status_code.name if span.status else "UNSET",
+                        "attributes": _scrub_trace_attributes(span.attributes),
+                    }
+                    self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                self._fh.flush()
+            return SpanExportResult.SUCCESS
+
+        def shutdown(self) -> None:
+            with self._lock:
+                if not self._fh.closed:
+                    self._fh.flush()
+                    self._fh.close()
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            with self._lock:
+                if not self._fh.closed:
+                    self._fh.flush()
+            return True
+
+    resource = Resource.create({"service.name": "video-pii-redactor"})
+    provider = TracerProvider(resource=resource)
+    provider.add_span_processor(PrivacyScrubSpanProcessor())
+    exporter = JsonlSpanExporter(trace_path)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+
+    existing_provider = otel_trace.get_tracer_provider()
+    if isinstance(existing_provider, otel_trace.ProxyTracerProvider):
+        otel_trace.set_tracer_provider(provider)
+        tracer = otel_trace.get_tracer("video_pii_redactor")
+    else:
+        tracer = provider.get_tracer("video_pii_redactor")
+
+    try:
+        yield tracer, trace_path
+    finally:
+        try:
+            provider.force_flush()
+        finally:
+            provider.shutdown()
+
+
+def _extract_ocr_lines_timed(
+    frame_bgr: np.ndarray,
+    ocr_lang: str,
+    min_conf: int,
+    ocr_scale: float,
+    ocr_engine: OcrEngine,
+    use_cuda: bool,
+) -> tuple[list[tuple[str, list[OcrToken]]], int, int]:
+    """Run extract_ocr_lines and return (lines, start_time_ns, end_time_ns)."""
+    start_ns = time.time_ns()
+    lines = extract_ocr_lines(frame_bgr, ocr_lang, min_conf, ocr_scale, ocr_engine, use_cuda)
+    end_ns = time.time_ns()
+    return lines, start_ns, end_ns
 
 
 # ---------------------------------------------------------------------------
@@ -397,11 +646,11 @@ def build_analyzer(
             regex=r"(?<![A-Za-z0-9])XX\d{6}X(?![A-Za-z0-9])",
             score=0.85,
         ),
-        # OCR misreads of 0/1 as O/l/I in one or two positions (e.g. 2l2345678)
+        # OCR misreads of 0/1 as O/l/I in one or two positions (e.g. 2l2345678, s2l2345678)
         Pattern(
             name="vtc_student_id_ocr_confusable",
             regex=(
-                r"(?<![A-Za-z0-9])2(?=\d*[OolI]\d*[OolI]?\d*(?![A-Za-z0-9]))"
+                r"(?<![A-Za-z0-9])[sS]?2(?=\d*[OolI]\d*[OolI]?\d*(?![A-Za-z0-9]))"
                 r"[\dOolI]{8}(?![A-Za-z0-9])"
             ),
             score=0.6,
@@ -413,13 +662,17 @@ def build_analyzer(
             patterns=vtc_patterns,
             context=["student", "id", "sid", "attendance", "vtc", "hkiit", "學號", "學生"],
             supported_language="en",
+            # Enforce case-sensitivity so lowercase xx123456x and [L/i] do not falsely match
+            global_regex_flags=re.DOTALL | re.MULTILINE,
         )
     )
 
     # 1b. Hong Kong / Cantonese Romanized Student Names (e.g. AU Chun Kin, LIANG YAODONG)
+    # "IP" is excluded from bare 1-given-name/glued patterns to avoid IT false positives
+    # ("IP Address", "Local IP", "IPAddress", "IPConfig", "IPSec").
     hk_romanized_surnames = (
         "AU|CHAN|CHEN|CHENG|CHEUNG|CHIU|CHOI|CHOW|CHOY|CHU|CHUNG|FONG|FUN|FUNG|"
-        "HO|HONG|HUI|IP|KO|KONG|KOO|KWOK|LAI|LAM|LAU|LAW|LEE|LEUNG|LI|LIANG|LO|LUI|"
+        "HO|HONG|HUI|KO|KONG|KOO|KWOK|LAI|LAM|LAU|LAW|LEE|LEUNG|LI|LIANG|LO|LUI|"
         "MA|MAK|MOK|NG|NGAN|PANG|POON|SHEN|SHER|SHUM|SIU|SO|SZETO|TAM|TANG|TONG|"
         "TSANG|TSUI|WAN|WONG|WU|XIE|YEUNG|YIM|YIP|YU|YUEN|ZHOU|ZHANG|WANG|LIU|"
         "YANG|HUANG|ZHAO|XU|SUN|ZHU|GAO|LIN|GUO|LUO"
@@ -429,6 +682,13 @@ def build_analyzer(
     english_word_surnames = {
         "FUN", "HO", "HONG", "LAW", "MA", "SO", "SUN", "TANG", "TONG", "WAN", "YIP",
     }
+    # Short/IT-prone surnames require two CamelCase given names in glued mode so
+    # tokens like "NGModule", "WANPort", and "LOGin" are not flagged as names.
+    glued_short_surnames = {"AU", "FUN", "HO", "KO", "LI", "LO", "MA", "NG", "SO", "WAN", "WU", "XU", "YU"}
+    hk_glued_long_surnames = "|".join(
+        n for n in hk_romanized_surnames.split("|") if n not in glued_short_surnames
+    )
+    hk_glued_short_surnames = "|".join(sorted(glued_short_surnames))
     hk_title_surnames = "|".join(
         n.title()
         for n in hk_romanized_surnames.split("|")
@@ -436,9 +696,10 @@ def build_analyzer(
     )
     hk_title_word_surnames = "|".join(sorted(n.title() for n in english_word_surnames))
     not_place = r"(?!Kong\b|KONG\b)"
-    not_after_hong = r"(?<!Hong\s)(?<!HONG\s)"
-    # Second given name may be hyphenated, spaced, or glued by OCR ("Tai-man", "Tai Man", "TaiMan")
-    given_title = r"[A-Z][a-z]{1,12}(?:[-\s][A-Za-z][a-z]{1,12}|[A-Z][a-z]{1,12})?"
+    not_after_hong = r"(?<!Hong\s)(?<!Hong\s\s)(?<!Hong-)(?<!HONG\s)(?<!HONG\s\s)(?<!HONG-)"
+    # Second given name may be hyphenated, spaced (uppercase start), or glued by OCR
+    # ("Tai-man", "Tai Man", "TaiMan") — lowercase words after whitespace are rejected.
+    given_title = r"[A-Z][a-z]{1,12}(?:(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}|[A-Z][a-z]{1,12})?"
     given_caps = r"[A-Z]{2,12}(?:[-\s][A-Z]{2,12})?"
     hk_name_patterns = [
         Pattern(
@@ -451,12 +712,29 @@ def build_analyzer(
             regex=rf"{not_after_hong}\b(?:{hk_romanized_surnames}),?\s+{not_place}{given_caps}\b",
             score=0.85,
         ),
+        # Require two given names for surname "IP" / "Ip" so bare IT terms stay visible
+        Pattern(
+            name="hk_romanized_name_ip_surname",
+            regex=(
+                rf"\b(?:IP|Ip),?\s+{not_place}"
+                r"(?:[A-Z][a-z]{1,12}(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}|[A-Z]{2,12}[-\s][A-Z]{2,12})\b"
+            ),
+            score=0.75,
+        ),
         # OCR often drops the spaces in table cells: "WONGSiuMing", "LAMHoi Yee"
         Pattern(
-            name="hk_romanized_name_glued",
+            name="hk_romanized_name_glued_long",
             regex=(
-                rf"\b(?:{hk_romanized_surnames})[A-Z][a-z]{{1,12}}"
+                rf"\b(?:{hk_glued_long_surnames})[A-Z][a-z]{{1,12}}"
                 r"(?:\s?[A-Z][a-z]{1,12})?\b"
+            ),
+            score=0.6,
+        ),
+        Pattern(
+            name="hk_romanized_name_glued_short",
+            regex=(
+                rf"\b(?:{hk_glued_short_surnames})[A-Z][a-z]{{1,12}}"
+                r"\s?[A-Z][a-z]{1,12}\b"
             ),
             score=0.6,
         ),
@@ -469,7 +747,7 @@ def build_analyzer(
             name="hk_romanized_name_title_word_surname",
             regex=(
                 rf"{not_after_hong}\b(?:{hk_title_word_surnames}),?\s+{not_place}"
-                r"[A-Z][a-z]{1,12}[-\s][A-Za-z][a-z]{1,12}\b"
+                r"[A-Z][a-z]{1,12}(?:-[A-Za-z]|\s[A-Z])[a-z]{1,12}\b"
             ),
             score=0.6,
         ),
@@ -493,6 +771,12 @@ def build_analyzer(
     # 1c. OCR-tolerant emails, local/IP URLs, scheme-only URLs and HK phone numbers
     # that Presidio's built-in recognizers miss; mapped onto the standard entity types.
     octet = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+    private_ip = (
+        rf"(?:127(?:\.{octet}){{3}}|10(?:\.{octet}){{3}}|"
+        rf"192\.168(?:\.{octet}){{2}}|172\.(?:1[6-9]|2\d|3[01])(?:\.{octet}){{2}}|0\.0\.0\.0)"
+    )
+    any_ip = rf"{octet}(?:\.{octet}){{3}}"
+    tlds = r"(?:hk|com|edu|org|net|gov|ac|co|io|ai|dev|app|cn|tw|mo|uk|us|sg|jp|me|info)"
     registry.add_recognizer(
         PatternRecognizer(
             supported_entity="EMAIL_ADDRESS",
@@ -501,9 +785,10 @@ def build_analyzer(
                 Pattern(
                     name="ocr_loose_email",
                     regex=(
-                        r"[\w.+\-]{1,64}\s?@\s?[a-z0-9][a-z0-9\-]*"
-                        r"(?:\.[a-z0-9\-]+|[.,]\s?(?:hk|com|edu|org|net|gov|ac|co|"
-                        r"io|ai|dev|app|cn|tw|mo|uk|us|sg|jp|me|info)\b)+"
+                        r"[\w+\-]+(?:\.\s?[\w+\-]+){0,8}\s?@\s?[a-z0-9][a-z0-9\-]*"
+                        r"(?:\.[a-z0-9\-]+|"
+                        r"(?:,\s?|\.\s)[a-z0-9][a-z0-9\-]*(?=[.,]\s?[a-z0-9])|"
+                        rf"(?:,\s?|\.\s){tlds}\b)+"
                     ),
                     score=0.7,
                 ),
@@ -511,19 +796,39 @@ def build_analyzer(
             supported_language="en",
         )
     )
-    # OCR sometimes reads "@" as "O", "Q" or "©" (name.surnameOstu.vtc.edu.hk). Presidio
+    # OCR sometimes reads "@" as "O", "Q", "©" or "®" (name.surnameOstu.vtc.edu.hk). Presidio
     # then reports only a URL, which a URL-only audit filter would un-redact.
+    # For O/Q misreads, require either structured local-part punctuation/digits or a known
+    # mail/edu domain suffix so camelCase domains (devOps.example.com) stay URL-only.
     registry.add_recognizer(
         PatternRecognizer(
             supported_entity="EMAIL_ADDRESS",
             name="OcrMisreadAtEmailRecognizer",
             patterns=[
                 Pattern(
-                    name="ocr_misread_at_email",
+                    name="ocr_misread_at_email_symbol",
                     regex=(
-                        r"(?<![A-Za-z0-9])[a-z0-9][a-z0-9._\-]*[a-z0-9][OQ©®][a-z0-9][a-z0-9\-]*"
-                        r"(?:\.[a-z0-9\-]+)*\.(?:hk|com|edu|org|net|gov|ac|co|io|ai|dev|"
-                        r"app|cn|tw|mo|uk|us|sg|jp|me|info)\b"
+                        r"(?<![A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?"
+                        rf"[©®][a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.{tlds}\b"
+                    ),
+                    score=0.6,
+                ),
+                Pattern(
+                    name="ocr_misread_at_email_oq_structured",
+                    regex=(
+                        r"(?<![A-Za-z0-9])"
+                        r"(?:[A-Za-z0-9]+[._\-][A-Za-z0-9._\-]*[A-Za-z0-9]"
+                        r"|[A-Za-z0-9._\-]*[0-9][A-Za-z0-9._\-]*[A-Za-z0-9]?)"
+                        rf"[OQ][a-z0-9][a-z0-9\-]*(?:\.[a-z0-9\-]+)*\.{tlds}\b"
+                    ),
+                    score=0.6,
+                ),
+                Pattern(
+                    name="ocr_misread_at_email_oq_known_domain",
+                    regex=(
+                        r"(?<![A-Za-z0-9])[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?[OQ]"
+                        r"(?:(?:gmail|yahoo|hotmail|outlook|icloud|live|msn|proton|protonmail|qq|163|126)\.(?:com|cn|hk)"
+                        r"|(?:[a-z0-9][a-z0-9\-]*\.)+edu(?:\.[a-z]{2})?)\b"
                     ),
                     score=0.6,
                 ),
@@ -543,10 +848,19 @@ def build_analyzer(
                     score=0.6,
                 ),
                 Pattern(
-                    name="localhost_or_ip_url",
+                    name="localhost_or_private_ip_url",
                     regex=(
-                        rf"(?<![\w.])(?:localhost|{octet}(?:\.{octet}){{3}})"
-                        r"(?::\d{2,5})?(?:/[^\s\"'<>]*)?(?![\w.])"
+                        rf"(?<![\w.])(?:localhost|{private_ip})"
+                        r"(?::\d{2,5})?(?:/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)?(?![\w]|\.\w)"
+                    ),
+                    score=0.6,
+                ),
+                Pattern(
+                    name="ip_url_with_port_or_path",
+                    regex=(
+                        rf"(?<![\w.]){any_ip}"
+                        r"(?::\d{2,5}(?:/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)?"
+                        r"|/(?:[^\s\"'<>]*[^\s\"'<>.,;:!?)])?)(?![\w]|\.\w)"
                     ),
                     score=0.6,
                 ),
@@ -561,12 +875,25 @@ def build_analyzer(
             patterns=[
                 Pattern(
                     name="hk_phone_with_cc",
-                    regex=r"(?<!\d)\+?852[\s\-]?[2-9]\d{3}[\s\-]?\d{4}(?!\d)",
+                    regex=r"(?<!\d)(?:\+?852|\(\+?852\))[\s\-]?[2-9]\d{3}[\s\-]?\d{4}(?!\d)",
+                    score=0.75,
+                ),
+                Pattern(
+                    name="hk_phone_labeled",
+                    regex=(
+                        r"(?:電話|手機|聯絡|Tel|Phone|Mobile|WhatsApp)"
+                        r"(?:[:：]\s*|\s+)[2-9]\d{3}[\s\-]?\d{4}(?!\d)"
+                    ),
                     score=0.75,
                 ),
                 Pattern(
                     name="hk_phone_local",
                     regex=r"(?<![\d\-])[2-9]\d{3}[\s\-]\d{4}(?![\d\-])",
+                    score=0.3,
+                ),
+                Pattern(
+                    name="hk_phone_local_compact",
+                    regex=r"(?<![\d\-])[2-9]\d{7}(?![\d\-])",
                     score=0.3,
                 ),
             ],
@@ -1156,7 +1483,7 @@ def _build_litert_adk_model(model_path: Path, try_gpu: bool, instruction: str):
     except ImportError as exc:
         raise RuntimeError(
             "--llm-guard needs Google ADK and the LiteRT-LM runtime. Install once with:\n"
-            "  python -m pip install google-adk litert-lm-api"
+            "  python -m pip install google-adk litert-lm-api litert-lm"
         ) from exc
 
     litert_lm.set_min_log_severity(litert_lm.LogSeverity.ERROR)
@@ -1164,11 +1491,23 @@ def _build_litert_adk_model(model_path: Path, try_gpu: bool, instruction: str):
     sampler = litert_lm.SamplerConfig(top_k=1, temperature=0.0)
 
     def _run(active_engine, system_text: str, user_text: str) -> str:
-        with active_engine.create_conversation(
-            system_message=system_text or None,
-            sampler_config=sampler,
-            max_output_tokens=1024,
-        ) as conversation:
+        conv_kwargs: dict[str, object] = {
+            "system_message": system_text or None,
+            "sampler_config": sampler,
+            "max_output_tokens": 1024,
+        }
+        if hasattr(litert_lm, "ConstrainedDecodingConfig") and hasattr(
+            litert_lm, "LiteRtLmConstraintProviderType"
+        ):
+            conv_kwargs["constrained_decoding_config"] = litert_lm.ConstrainedDecodingConfig(
+                enable=True,
+                provider=litert_lm.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+            )
+        if hasattr(litert_lm, "ThinkingConfig"):
+            conv_kwargs["thinking_config"] = litert_lm.ThinkingConfig(
+                enable_thinking=False
+            )
+        with active_engine.create_conversation(**conv_kwargs) as conversation:
             message = conversation.send_message(user_text, response_format=response_format)
         return "".join(
             part.get("text", "")
@@ -1183,7 +1522,18 @@ def _build_litert_adk_model(model_path: Path, try_gpu: bool, instruction: str):
             engine = litert_lm.Engine(str(model_path), backend=litert_lm.Backend.GPU())
             _run(engine, instruction, "1: ok")
             backend_name = "gpu"
-        except Exception:  # GPU driver/backend problems surface in many forms; CPU always works
+        except (ValueError, TypeError):
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:  # GPU driver/backend problems surface in many forms; CPU works
+            console.print(
+                f"[yellow]LLM guard GPU probe failed ({type(exc).__name__}: {exc}); "
+                "falling back to CPU.[/yellow]"
+            )
             if engine is not None:
                 try:
                     engine.close()
@@ -1202,8 +1552,15 @@ def _build_litert_adk_model(model_path: Path, try_gpu: bool, instruction: str):
         async def generate_content_async(self, llm_request, stream: bool = False):
             system_text = ""
             if llm_request.config is not None and llm_request.config.system_instruction:
-                instruction = llm_request.config.system_instruction
-                system_text = instruction if isinstance(instruction, str) else str(instruction)
+                sys_inst = llm_request.config.system_instruction
+                if isinstance(sys_inst, str):
+                    system_text = sys_inst
+                elif hasattr(sys_inst, "parts") and sys_inst.parts:
+                    system_text = "".join(
+                        getattr(p, "text", "") or "" for p in sys_inst.parts
+                    )
+                else:
+                    system_text = str(sys_inst)
             user_text = ""
             for content in reversed(llm_request.contents or []):
                 if content.role == "user" and content.parts:
@@ -1236,6 +1593,7 @@ class LlmPiiGuard:
         try_gpu: bool = False,
         batch_lines: int = 16,
         policy: Optional[str] = None,
+        tracer: Optional[object] = None,
     ) -> None:
         custom = policy is not None and policy.strip() != LLM_GUARD_DEFAULT_POLICY
         policy_text = policy.strip() if policy else LLM_GUARD_DEFAULT_POLICY
@@ -1244,12 +1602,16 @@ class LlmPiiGuard:
         # Only a label and hash are kept for the report/checkpoint, never the prompt text
         self.prompt_id = f"custom:{digest}" if custom else "default"
         self.model_path = resolve_litert_model_path(model)
-        self.model = self.model_path.name if Path(model).expanduser().exists() else model
+        expanded_model = Path(model).expanduser()
+        self.model = expanded_model.name if expanded_model.exists() else model
         self.batch_lines = max(1, batch_lines)
         self.unique_lines_checked = 0
         self.spans_found = 0
         self.unparsed_lines = 0
         self._cache: dict[str, list[tuple[int, int]]] = {}
+        self._lock = threading.Lock()
+        self._closed = False
+        self._tracer = tracer if tracer is not None else _NOOP_TRACER
 
         adk_model, self._engine, self.backend = _build_litert_adk_model(
             self.model_path, try_gpu, instruction
@@ -1259,39 +1621,66 @@ class LlmPiiGuard:
         from google.genai import types as genai_types
 
         self._genai_types = genai_types
+        # Use a callable instruction so ADK does not treat {placeholders} in custom
+        # --llm-guard-prompt files as session-state template variables.
         agent = LlmAgent(
             name="pii_guard",
             model=adk_model,
-            instruction=instruction,
+            instruction=lambda _ctx: instruction,
             include_contents="none",
         )
         self._runner = InMemoryRunner(agent=agent, app_name="video_pii_guard")
         self._loop = asyncio.new_event_loop()
 
-    def close(self) -> None:
-        self._engine.close()
-        self._loop.close()
+    def __enter__(self) -> "LlmPiiGuard":
+        return self
 
-    async def _ask(self, prompt: str) -> str:
-        session = await self._runner.session_service.create_session(
-            app_name=self._runner.app_name, user_id="local"
-        )
-        reply = ""
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._engine.close()
+            finally:
+                self._loop.close()
+
+    async def _ask(self, prompt: str, parent_ctx=None) -> str:
+        otel_context = None
+        token = None
+        if parent_ctx is not None:
+            try:
+                from opentelemetry import context as otel_context
+
+                token = otel_context.attach(parent_ctx)
+            except ImportError:
+                otel_context = None
         try:
-            async for event in self._runner.run_async(
-                user_id="local",
-                session_id=session.id,
-                new_message=self._genai_types.Content(
-                    role="user", parts=[self._genai_types.Part(text=prompt)]
-                ),
-            ):
-                if event.is_final_response() and event.content and event.content.parts:
-                    reply = "".join(p.text or "" for p in event.content.parts)
-        finally:
-            await self._runner.session_service.delete_session(
-                app_name=self._runner.app_name, user_id="local", session_id=session.id
+            session = await self._runner.session_service.create_session(
+                app_name=self._runner.app_name, user_id="local"
             )
-        return reply
+            reply = ""
+            try:
+                async for event in self._runner.run_async(
+                    user_id="local",
+                    session_id=session.id,
+                    new_message=self._genai_types.Content(
+                        role="user", parts=[self._genai_types.Part(text=prompt)]
+                    ),
+                ):
+                    if event.is_final_response() and event.content and event.content.parts:
+                        reply = "".join(p.text or "" for p in event.content.parts)
+            finally:
+                await self._runner.session_service.delete_session(
+                    app_name=self._runner.app_name, user_id="local", session_id=session.id
+                )
+            return reply
+        finally:
+            if otel_context is not None and token is not None:
+                otel_context.detach(token)
 
     @staticmethod
     def _parse(reply: str) -> Optional[_GuardOutput]:
@@ -1304,6 +1693,10 @@ class LlmPiiGuard:
             return None
 
     @staticmethod
+    def _has_cjk(text: str) -> bool:
+        return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+    @staticmethod
     def _locate(line: str, needle: str) -> list[tuple[int, int]]:
         """Map a model-quoted substring back to character spans; unknown text is ignored."""
         needle = needle.strip()
@@ -1312,6 +1705,11 @@ class LlmPiiGuard:
         haystack, target = line, needle
         if target not in haystack:
             haystack, target = line.lower(), needle.lower()
+        # Require ASCII word boundaries for short ASCII needles so "Ng" does not
+        # redact inside "Warning"/"Pending" and "Li" does not redact inside "Link"/"List".
+        if needle.isascii() and len(needle) <= 3:
+            pattern = rf"(?<![A-Za-z0-9]){re.escape(target)}(?![A-Za-z0-9])"
+            return [(m.start(), m.end()) for m in re.finditer(pattern, haystack)]
         spans: list[tuple[int, int]] = []
         pos = haystack.find(target)
         while pos >= 0:
@@ -1319,43 +1717,88 @@ class LlmPiiGuard:
             pos = haystack.find(target, pos + len(target))
         return spans
 
-    def _check_batch(self, batch: list[str]) -> None:
-        prompt = "\n".join(f"{i}: {line}" for i, line in enumerate(batch, start=1))
-        parsed = self._parse(self._loop.run_until_complete(self._ask(prompt)))
-        if parsed is None:
-            if len(batch) > 1:
-                mid = len(batch) // 2
-                self._check_batch(batch[:mid])
-                self._check_batch(batch[mid:])
-            else:
+    def _check_batch(self, batch: list[str], cache_hits: int = 0) -> None:
+        numbered_lines = [
+            f"{i}: {re.sub(r'[\r\n]+', ' ', line)}" for i, line in enumerate(batch, start=1)
+        ]
+        prompt = "\n".join(numbered_lines)
+        tracer = getattr(self, "_tracer", _NOOP_TRACER)
+        parsed: Optional[_GuardOutput] = None
+        with tracer.start_as_current_span("llm_guard.batch") as batch_span:
+            batch_span.set_attribute("batch_size", len(batch))
+            batch_span.set_attribute("cache_hits", cache_hits)
+            batch_span.set_attribute("model", getattr(self, "model", ""))
+            batch_span.set_attribute("runtime", f"litert-lm ({getattr(self, 'backend', 'unknown')})")
+            parent_ctx = None
+            try:
+                from opentelemetry import context as otel_context
+
+                parent_ctx = otel_context.get_current()
+            except ImportError:
+                pass
+            try:
+                coro = (
+                    self._ask(prompt, parent_ctx=parent_ctx)
+                    if parent_ctx is not None
+                    else self._ask(prompt)
+                )
+                parsed = self._parse(self._loop.run_until_complete(coro))
+            except Exception as exc:
+                console.print(
+                    f"[yellow]LLM guard batch error (size {len(batch)}):[/yellow] "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                parsed = None
+            if parsed is not None:
+                found: dict[int, list[tuple[int, int]]] = {}
+                for finding in parsed.findings:
+                    if 1 <= finding.line <= len(batch):
+                        found.setdefault(finding.line, []).extend(
+                            self._locate(batch[finding.line - 1], finding.text)
+                        )
+                batch_spans = 0
+                for i, line in enumerate(batch, start=1):
+                    spans = sorted(set(found.get(i, [])))
+                    self._cache[line] = spans
+                    self.unique_lines_checked += 1
+                    self.spans_found += len(spans)
+                    batch_spans += len(spans)
+                batch_span.set_attribute("unique_lines_checked", self.unique_lines_checked)
+                batch_span.set_attribute("spans_found", batch_spans)
+                batch_span.set_attribute("unparsed_lines", self.unparsed_lines)
+                return
+            if len(batch) == 1:
                 # Cache the miss so a line the model cannot answer is not retried every frame
                 self._cache[batch[0]] = []
                 self.unparsed_lines += 1
-            return
-        found: dict[int, list[tuple[int, int]]] = {}
-        for finding in parsed.findings:
-            if 1 <= finding.line <= len(batch):
-                found.setdefault(finding.line, []).extend(
-                    self._locate(batch[finding.line - 1], finding.text)
-                )
-        for i, line in enumerate(batch, start=1):
-            spans = sorted(set(found.get(i, [])))
-            self._cache[line] = spans
-            self.unique_lines_checked += 1
-            self.spans_found += len(spans)
+                batch_span.set_attribute("unique_lines_checked", self.unique_lines_checked)
+                batch_span.set_attribute("spans_found", 0)
+                batch_span.set_attribute("unparsed_lines", self.unparsed_lines)
+                return
+        mid = len(batch) // 2
+        self._check_batch(batch[:mid])
+        self._check_batch(batch[mid:])
 
     def find_spans(self, lines: list[str]) -> dict[str, list[tuple[int, int]]]:
         """Return PII character spans for each line, querying the model for unseen lines."""
-        pending = list(
-            dict.fromkeys(
+        with self._lock:
+            unique_lines = list(dict.fromkeys(lines))
+            cache_hits = sum(1 for ln in unique_lines if ln in self._cache)
+            pending = [
                 ln
-                for ln in lines
-                if ln not in self._cache and len(ln.strip()) >= 3 and any(c.isalnum() for c in ln)
-            )
-        )
-        for i in range(0, len(pending), self.batch_lines):
-            self._check_batch(pending[i : i + self.batch_lines])
-        return {ln: self._cache.get(ln, []) for ln in lines}
+                for ln in unique_lines
+                if ln not in self._cache
+                and (
+                    (self._has_cjk(ln) and len(ln.strip()) >= 2)
+                    or (len(ln.strip()) >= 3 and any(c.isalnum() for c in ln))
+                )
+            ]
+            for i in range(0, len(pending), self.batch_lines):
+                self._check_batch(
+                    pending[i : i + self.batch_lines],
+                    cache_hits=cache_hits if i == 0 else 0,
+                )
+            return {ln: self._cache.get(ln, []) for ln in lines}
 
     def summary(self) -> dict[str, object]:
         return {
@@ -1377,76 +1820,81 @@ def _analyze_ocr_lines(
     padding_px: int,
     min_score: float,
     llm_guard: Optional[LlmPiiGuard] = None,
+    tracer: Optional[object] = None,
 ) -> list[FrameDetection]:
     """Run Presidio entity analysis on extracted OCR lines and build padded boxes."""
     detections: list[FrameDetection] = []
+    active_tracer = tracer if tracer is not None else _NOOP_TRACER
 
     normalized = [_normalize_ocr_text(raw) for raw, _ in ocr_lines]
     guard_spans = llm_guard.find_spans(normalized) if llm_guard is not None else {}
 
-    for line_text, (_, tokens) in zip(normalized, ocr_lines):
-        results = analyzer.analyze(
-            text=line_text,
-            language="en",
-            entities=entities,
-            score_threshold=min_score,
-        )
-        # Add LLM-guard spans that the regex/NER recognizers did not already cover
-        for g_start, g_end in guard_spans.get(line_text, []):
-            if not any(r.start <= g_start and r.end >= g_end for r in results):
-                results.append(
-                    RecognizerResult(
-                        entity_type=LLM_GUARD_ENTITY, start=g_start, end=g_end, score=1.0
+    with active_tracer.start_as_current_span("presidio.analyze") as presidio_span:
+        presidio_span.set_attribute("ocr_lines", len(normalized))
+        for line_text, (_, tokens) in zip(normalized, ocr_lines):
+            results = analyzer.analyze(
+                text=line_text,
+                language="en",
+                entities=entities,
+                score_threshold=min_score,
+            )
+            # Add LLM-guard spans that the regex/NER recognizers did not already cover
+            for g_start, g_end in guard_spans.get(line_text, []):
+                if not any(r.start <= g_start and r.end >= g_end for r in results):
+                    results.append(
+                        RecognizerResult(
+                            entity_type=LLM_GUARD_ENTITY, start=g_start, end=g_end, score=1.0
+                        )
                     )
-                )
-        for res in results:
-            overlapping = [
-                tok
-                for tok in tokens
-                if tok.char_end > res.start and tok.char_start < res.end
-            ]
-            if not overlapping:
-                continue
-
-            spans = [_token_match_x_span(t, res.start, res.end) for t in overlapping]
-            raw_x1 = min(sp[0] for sp in spans)
-            raw_y1 = min(t.y for t in overlapping)
-            raw_x2 = max(sp[1] for sp in spans)
-            raw_y2 = max(t.y + t.h for t in overlapping)
-            raw_w = raw_x2 - raw_x1
-            raw_h = raw_y2 - raw_y1
-
-            # Filter out tiny OCR icon/border noise
-            if raw_w < 14 or raw_h < 8:
-                continue
-
-            # Filter out implausible NER PERSON false positives (single-char noise or wide UI bars)
-            if res.entity_type == "PERSON":
-                matched_text = line_text[res.start : res.end].strip()
-                if (
-                    len(matched_text) < 3
-                    or len(matched_text) > 60
-                    or raw_w > 500
-                    or not any(ch.isalpha() for ch in matched_text)
-                ):
+            for res in results:
+                overlapping = [
+                    tok
+                    for tok in tokens
+                    if tok.char_end > res.start and tok.char_start < res.end
+                ]
+                if not overlapping:
                     continue
 
-            x1 = max(0, raw_x1 - padding_px)
-            y1 = max(0, raw_y1 - padding_px)
-            x2 = min(width, raw_x2 + padding_px)
-            y2 = min(height, raw_y2 + padding_px)
+                spans = [_token_match_x_span(t, res.start, res.end) for t in overlapping]
+                raw_x1 = min(sp[0] for sp in spans)
+                raw_y1 = min(t.y for t in overlapping)
+                raw_x2 = max(sp[1] for sp in spans)
+                raw_y2 = max(t.y + t.h for t in overlapping)
+                raw_w = raw_x2 - raw_x1
+                raw_h = raw_y2 - raw_y1
 
-            if x2 > x1 and y2 > y1:
-                detections.append(
-                    FrameDetection(
-                        x=x1,
-                        y=y1,
-                        w=x2 - x1,
-                        h=y2 - y1,
-                        entity_type=res.entity_type,
-                        score=float(res.score),
+                # Filter out tiny OCR icon/border noise
+                if raw_w < 14 or raw_h < 8:
+                    continue
+
+                # Filter out implausible NER PERSON false positives (single-char noise or wide UI bars)
+                if res.entity_type == "PERSON":
+                    matched_text = line_text[res.start : res.end].strip()
+                    if (
+                        len(matched_text) < 3
+                        or len(matched_text) > 60
+                        or raw_w > 500
+                        or not any(ch.isalpha() for ch in matched_text)
+                    ):
+                        continue
+
+                x1 = max(0, raw_x1 - padding_px)
+                y1 = max(0, raw_y1 - padding_px)
+                x2 = min(width, raw_x2 + padding_px)
+                y2 = min(height, raw_y2 + padding_px)
+
+                if x2 > x1 and y2 > y1:
+                    detections.append(
+                        FrameDetection(
+                            x=x1,
+                            y=y1,
+                            w=x2 - x1,
+                            h=y2 - y1,
+                            entity_type=res.entity_type,
+                            score=float(res.score),
+                        )
                     )
-                )
+        presidio_span.set_attribute("detections", len(detections))
 
     return detections
 
@@ -1636,11 +2084,13 @@ def process_video_frames_parallel(
     use_cuda: bool = False,
     scene_cooldown_sec: float = 0.25,
     llm_guard: Optional[LlmPiiGuard] = None,
+    tracer: Optional[object] = None,
 ) -> tuple[list[RedactionSegment], dict[str, int], VideoMetadata]:
     """
     Stream frames from `video_path` (all frames when `no_sample=True`, or
-    keyframes when `no_sample=False`), run Tesseract OCR in a bounded
-    multi-threaded pool, and run Presidio analysis on the main thread.
+    keyframes when `no_sample=False`), run RapidOCR or Tesseract OCR in a bounded
+    multi-threaded pool, and run Presidio analysis (plus optional Gemma guard) on
+    the main thread.
     """
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -1677,7 +2127,9 @@ def process_video_frames_parallel(
     frame_idx = 0
 
     max_in_flight = max(target_concurrency, 1)
-    in_flight: dict[Future[list[tuple[str, list[OcrToken]]]], tuple[int, float, Optional[np.ndarray]]] = {}
+    active_tracer = tracer if tracer is not None else _NOOP_TRACER
+    in_flight: dict[Future[tuple[list[tuple[str, list[OcrToken]]], int, int]], tuple[int, float, Optional[np.ndarray]]] = {}
+    ocr_frames_processed = 0
     per_frame_results: list[tuple[int, float, list[FrameDetection]]] = []
     entity_counts: dict[str, int] = {}
 
@@ -1749,21 +2201,33 @@ def process_video_frames_parallel(
             ckpt_file.write(json.dumps({"header": config_sig}) + "\n")
             ckpt_file.flush()
 
-    def _drain_completed(done_futures: Iterable[Future[list[tuple[str, list[OcrToken]]]]]) -> None:
-        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight
+    def _drain_completed(done_futures: Iterable[Future[tuple[list[tuple[str, list[OcrToken]]], int, int]]]) -> None:
+        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight, ocr_frames_processed
         for fut in done_futures:
             f_idx, ts, preview_img = in_flight.pop(fut)
-            ocr_lines = fut.result()
-            detections = _analyze_ocr_lines(
-                ocr_lines=ocr_lines,
-                width=width,
-                height=height,
-                analyzer=analyzer,
-                entities=entities,
-                padding_px=padding_px,
-                min_score=min_score,
-                llm_guard=llm_guard,
-            )
+            ocr_lines, ocr_start_ns, ocr_end_ns = fut.result()
+            ocr_frames_processed += 1
+            with active_tracer.start_as_current_span("ocr.frame") as frame_span:
+                frame_span.set_attribute("frame_idx", f_idx)
+                frame_span.set_attribute("ocr_lines", len(ocr_lines))
+                infer_span = active_tracer.start_span("ocr.infer", start_time=ocr_start_ns)
+                infer_span.set_attribute("frame_idx", f_idx)
+                infer_span.set_attribute("ocr_engine", ocr_engine.value)
+                infer_span.set_attribute("ocr_lines", len(ocr_lines))
+                infer_span.set_attribute("duration_ms", round((ocr_end_ns - ocr_start_ns) / 1_000_000.0, 3))
+                infer_span.end(end_time=ocr_end_ns)
+                detections = _analyze_ocr_lines(
+                    ocr_lines=ocr_lines,
+                    width=width,
+                    height=height,
+                    analyzer=analyzer,
+                    entities=entities,
+                    padding_px=padding_px,
+                    min_score=min_score,
+                    llm_guard=llm_guard,
+                    tracer=active_tracer,
+                )
+                frame_span.set_attribute("detections", len(detections))
             if detections and preview_frames and preview_img is not None:
                 save_debug_preview(
                     frame_bgr=preview_img,
@@ -1810,109 +2274,118 @@ def process_video_frames_parallel(
     label = "Processing all frames" if no_sample else "Scanning & OCR keyframes"
     start_wall = time.monotonic()
     last_log_t = start_wall
-    with (
-        ThreadPoolExecutor(max_workers=pool_max) as executor,
-        Progress(
-            SpinnerColumn(),
-            TextColumn(f"[bold magenta]{label}[/bold magenta]"),
-            BarColumn(),
-            TextColumn("{task.completed}/{task.total} frames"),
-            TimeElapsedColumn(),
-            TimeRemainingColumn(),
-            console=console,
-        ) as progress,
-    ):
-        task_id = progress.add_task("process", total=max(total_frames, 1))
+    with active_tracer.start_as_current_span("frames.process") as frames_span:
+        frames_span.set_attribute("workers", pool_max)
+        frames_span.set_attribute("width", width)
+        frames_span.set_attribute("height", height)
+        frames_span.set_attribute("fps", round(fps, 4))
+        with (
+            ThreadPoolExecutor(max_workers=pool_max) as executor,
+            Progress(
+                SpinnerColumn(),
+                TextColumn(f"[bold magenta]{label}[/bold magenta]"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} frames"),
+                TimeElapsedColumn(),
+                TimeRemainingColumn(),
+                console=console,
+            ) as progress,
+        ):
+            task_id = progress.add_task("process", total=max(total_frames, 1))
 
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-            timestamp = frame_idx / fps
-            if no_sample:
-                small_gray = cv2.cvtColor(
-                    cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
-                    cv2.COLOR_BGR2GRAY,
-                )
-                if (
-                    last_ocr_gray is not None
-                    and last_ocr_frame_idx is not None
-                    and _is_static_frame(last_ocr_gray, small_gray)
-                ):
-                    should_sample = False
-                    reused_from.append((frame_idx, timestamp, last_ocr_frame_idx))
-                else:
-                    should_sample = True
-                    last_ocr_gray = small_gray
-                    last_ocr_frame_idx = frame_idx
-            else:
-                small_gray = cv2.cvtColor(
-                    cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
-                    cv2.COLOR_BGR2GRAY,
-                )
-                should_sample = False
-                if frame_idx == 0 or (timestamp - last_sample_t) >= sample_interval:
-                    should_sample = True
-                elif (
-                    prev_small_gray is not None
-                    and (timestamp - last_sample_t) >= scene_cooldown_sec
-                ):
-                    diff_prev = float(np.mean(cv2.absdiff(prev_small_gray, small_gray)))
-                    diff_last = (
-                        float(np.mean(cv2.absdiff(last_sampled_gray, small_gray)))
-                        if last_sampled_gray is not None
-                        else diff_prev
+                timestamp = frame_idx / fps
+                if no_sample:
+                    small_gray = cv2.cvtColor(
+                        cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGR2GRAY,
                     )
-                    if diff_prev >= scene_threshold or diff_last >= (scene_threshold * 1.5):
+                    if (
+                        last_ocr_gray is not None
+                        and last_ocr_frame_idx is not None
+                        and _is_static_frame(last_ocr_gray, small_gray)
+                    ):
+                        should_sample = False
+                        reused_from.append((frame_idx, timestamp, last_ocr_frame_idx))
+                    else:
                         should_sample = True
+                        last_ocr_gray = small_gray
+                        last_ocr_frame_idx = frame_idx
+                else:
+                    small_gray = cv2.cvtColor(
+                        cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGR2GRAY,
+                    )
+                    should_sample = False
+                    if frame_idx == 0 or (timestamp - last_sample_t) >= sample_interval:
+                        should_sample = True
+                    elif (
+                        prev_small_gray is not None
+                        and (timestamp - last_sample_t) >= scene_cooldown_sec
+                    ):
+                        diff_prev = float(np.mean(cv2.absdiff(prev_small_gray, small_gray)))
+                        diff_last = (
+                            float(np.mean(cv2.absdiff(last_sampled_gray, small_gray)))
+                            if last_sampled_gray is not None
+                            else diff_prev
+                        )
+                        if diff_prev >= scene_threshold or diff_last >= (scene_threshold * 1.5):
+                            should_sample = True
+
+                    if should_sample:
+                        last_sample_t = timestamp
+                        last_sampled_gray = small_gray
+                    prev_small_gray = small_gray
 
                 if should_sample:
-                    last_sample_t = timestamp
-                    last_sampled_gray = small_gray
-                prev_small_gray = small_gray
+                    if frame_idx in cached_results:
+                        cached_ts, cached_dets = cached_results[frame_idx]
+                        per_frame_results.append((frame_idx, cached_ts, cached_dets))
+                    else:
+                        frame_copy = frame.copy()
+                        fut = executor.submit(
+                            _extract_ocr_lines_timed,
+                            frame_copy,
+                            ocr_lang,
+                            30,
+                            ocr_scale,
+                            ocr_engine,
+                            use_cuda,
+                        )
+                        in_flight[fut] = (
+                            frame_idx,
+                            timestamp,
+                            frame_copy if preview_frames else None,
+                        )
+                        if len(in_flight) >= max_in_flight:
+                            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                            _drain_completed(done)
 
-            if should_sample:
-                if frame_idx in cached_results:
-                    cached_ts, cached_dets = cached_results[frame_idx]
-                    per_frame_results.append((frame_idx, cached_ts, cached_dets))
-                else:
-                    frame_copy = frame.copy()
-                    fut = executor.submit(
-                        extract_ocr_lines,
-                        frame_copy,
-                        ocr_lang,
-                        30,
-                        ocr_scale,
-                        ocr_engine,
-                        use_cuda,
+                frame_idx += 1
+                progress.update(task_id, advance=1)
+                now = time.monotonic()
+                if not console.is_terminal and total_frames > 0 and (now - last_log_t) >= 5.0:
+                    elapsed = now - start_wall
+                    rate = frame_idx / max(elapsed, 0.001)
+                    eta_sec = (total_frames - frame_idx) / max(rate, 0.001)
+                    console.print(
+                        f"  Progress: {frame_idx}/{total_frames} frames "
+                        f"({frame_idx * 100.0 / total_frames:.1f}%) | "
+                        f"elapsed {_format_duration(elapsed)} | ETA ~{_format_duration(eta_sec)}"
                     )
-                    in_flight[fut] = (
-                        frame_idx,
-                        timestamp,
-                        frame_copy if preview_frames else None,
-                    )
-                    if len(in_flight) >= max_in_flight:
-                        done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-                        _drain_completed(done)
+                    last_log_t = now
 
-            frame_idx += 1
-            progress.update(task_id, advance=1)
-            now = time.monotonic()
-            if not console.is_terminal and total_frames > 0 and (now - last_log_t) >= 5.0:
-                elapsed = now - start_wall
-                rate = frame_idx / max(elapsed, 0.001)
-                eta_sec = (total_frames - frame_idx) / max(rate, 0.001)
-                console.print(
-                    f"  Progress: {frame_idx}/{total_frames} frames "
-                    f"({frame_idx * 100.0 / total_frames:.1f}%) | "
-                    f"elapsed {_format_duration(elapsed)} | ETA ~{_format_duration(eta_sec)}"
-                )
-                last_log_t = now
+            while in_flight:
+                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                _drain_completed(done)
 
-        while in_flight:
-            done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
-            _drain_completed(done)
+        frames_span.set_attribute("total_frames", frame_idx)
+        frames_span.set_attribute("static_reused", len(reused_from))
+        frames_span.set_attribute("ocr_frames", ocr_frames_processed)
 
     if ckpt_file is not None:
         ckpt_file.close()
@@ -2072,24 +2545,56 @@ def _drop_isolated_flicker(
     """
     ordered = sorted(segments, key=lambda s: s.t_start)
     starts = [s.t_start for s in ordered]
+    # Track running max t_end so backward scan never misses a long preceding segment
+    # whose t_end still reaches within max_time_gap_sec of seg.t_start.
+    prefix_max_end: list[float] = []
+    running_max = -1.0
+    for s in ordered:
+        if s.t_end > running_max:
+            running_max = s.t_end
+        prefix_max_end.append(running_max)
+
+    def _supports(seg: RedactionSegment, other: RedactionSegment) -> bool:
+        if other.t_end < seg.t_start - max_time_gap_sec:
+            return False
+        if other.t_start > seg.t_end + max_time_gap_sec:
+            return False
+        # Do not let two unrelated short hallucinations on the same frame keep each other alive
+        if other.t_start == seg.t_start and (other.t_end - other.t_start) < min_duration_sec:
+            return False
+        similar_size = (
+            min(seg.w, other.w) / max(seg.w, other.w) >= 0.75
+            and min(seg.h, other.h) / max(seg.h, other.h) >= 0.75
+        )
+        if not similar_size:
+            return False
+        horiz_overlap = seg.x < other.x + other.w and other.x < seg.x + seg.w
+        scx, scy = seg.x + seg.w / 2.0, seg.y + seg.h / 2.0
+        ocx, ocy = other.x + other.w / 2.0, other.y + other.h / 2.0
+        close_xy = (horiz_overlap or abs(scx - ocx) <= 250.0) and abs(scy - ocy) <= 250.0
+        return close_xy and bool(set(seg.entity_types) & set(other.entity_types))
+
     kept: list[RedactionSegment] = []
     for idx, seg in enumerate(ordered):
         if (seg.t_end - seg.t_start) >= min_duration_sec:
             kept.append(seg)
             continue
-        lo = bisect.bisect_left(starts, seg.t_start - max_time_gap_sec - min_duration_sec)
-        hi = bisect.bisect_right(starts, seg.t_end + max_time_gap_sec)
-        for other_idx in range(lo, hi):
-            other = ordered[other_idx]
-            if other_idx == idx or other.t_end < seg.t_start - max_time_gap_sec:
-                continue
-            similar_size = (
-                min(seg.w, other.w) / max(seg.w, other.w) >= 0.75
-                and min(seg.h, other.h) / max(seg.h, other.h) >= 0.75
-            )
-            if similar_size and set(seg.entity_types) & set(other.entity_types):
-                kept.append(seg)
+        supported = False
+        cutoff = seg.t_start - max_time_gap_sec
+        for other_idx in range(idx - 1, -1, -1):
+            if prefix_max_end[other_idx] < cutoff:
                 break
+            if _supports(seg, ordered[other_idx]):
+                supported = True
+                break
+        if not supported:
+            hi = bisect.bisect_right(starts, seg.t_end + max_time_gap_sec)
+            for other_idx in range(idx + 1, hi):
+                if _supports(seg, ordered[other_idx]):
+                    supported = True
+                    break
+        if supported:
+            kept.append(seg)
     return kept
 
 
@@ -2249,12 +2754,16 @@ def render_redacted_video(
             "0:a?",
             "-map_metadata",
             "-1",
+            "-map_metadata:s",
+            "-1",
             "-map_chapters",
             "-1",
             "-c:v",
             "copy",
             "-c:a",
             "copy",
+            "-movflags",
+            "+faststart",
             str(output_video),
         ]
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -2293,6 +2802,8 @@ def render_redacted_video(
             "-map",
             "0:a?",
             "-map_metadata",
+            "-1",
+            "-map_metadata:s",
             "-1",
             "-map_chapters",
             "-1",
@@ -2513,201 +3024,288 @@ def main(
         readable=True,
         help="Skip OCR/Presidio and render directly from a masking JSON file (report or segment list).",
     ),
+    trace: bool = typer.Option(
+        False,
+        "--trace",
+        help="Write privacy-safe OpenTelemetry spans (including scrubbed Google ADK spans) to <name>_redaction_trace.jsonl.",
+    ),
+    trace_output: Optional[Path] = typer.Option(
+        None,
+        "--trace-output",
+        help="Optional path for the JSONL trace file (defaults to <output_stem>_redaction_trace.jsonl; implies --trace).",
+    ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
     output_video = output or input_video.with_name(f"{input_video.stem}_redacted.mp4")
     report_path = input_video.with_name(f"{input_video.stem}_redaction_report.json")
+    trace_enabled = trace or (trace_output is not None)
+    resolved_trace_path = (
+        trace_output
+        if trace_output is not None
+        else output_video.with_name(f"{output_video.stem}_redaction_trace.jsonl")
+    )
 
     console.print(f"[bold]Input:[/bold]  {input_video}")
     console.print(f"[bold]Output:[/bold] {output_video}")
 
-    # 1. Initialize offline dependencies
-    ffmpeg_exe = check_ffmpeg_available()
-    encoder = select_video_encoder(ffmpeg_exe) if use_gpu else "libx264"
-    console.print(f"[bold]Encoder:[/bold] {encoder}")
-
     if llm_guard_prompt is not None and not llm_guard:
         raise typer.BadParameter("--llm-guard-prompt only applies together with --llm-guard.")
+    if segments_json is not None and llm_guard:
+        raise typer.BadParameter("--segments-json cannot be combined with --llm-guard.")
 
-    checkpoint_path: Optional[Path] = None
-    guard: Optional[LlmPiiGuard] = None
-    if segments_json is not None:
-        console.print(f"[bold]Masking JSON:[/bold] {segments_json} (skipping OCR/Presidio)")
-        payload = json.loads(segments_json.read_text(encoding="utf-8"))
-        raw_items = payload["segments"] if isinstance(payload, dict) and "segments" in payload else payload
-        if not isinstance(raw_items, list):
-            raise typer.BadParameter(
-                "segments-json must be a JSON list of segments or a report dict with 'segments'."
-            )
-        merged_segments = [RedactionSegment.model_validate(item) for item in raw_items]
-        entity_counts: dict[str, int] = {}
-        for seg in merged_segments:
-            for ent in (seg.entity_types or ["MANUAL"]):
-                entity_counts[ent] = entity_counts.get(ent, 0) + 1
+    with _trace_session(trace_enabled, resolved_trace_path) as (tracer, active_trace_path):
+        with tracer.start_as_current_span("video_pii_redact.run") as root_span:
+            root_span.set_attribute("input_file", input_video.name)
+            root_span.set_attribute("output_file", output_video.name)
+            root_span.set_attribute("mode", mode.value)
+            root_span.set_attribute("no_sample", no_sample)
+            root_span.set_attribute("gpu_enabled", use_gpu)
+            root_span.set_attribute("llm_guard", llm_guard)
+            root_span.set_attribute("segments_json_mode", segments_json is not None)
 
-        cap = cv2.VideoCapture(str(input_video))
-        if not cap.isOpened():
-            raise RuntimeError(f"Failed to open video file: {input_video}")
-        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0) or 30.0
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        cap.release()
-        duration_sec = total_frames / fps if total_frames > 0 else 0.0
-        metadata = VideoMetadata(
-            input_file=str(input_video),
-            output_file=str(output_video),
-            width=width,
-            height=height,
-            fps=round(fps, 4),
-            duration_sec=round(duration_sec, 4),
-            total_frames=total_frames,
-            sampled_frames=0,
-        )
-        ocr_lang = "manual-json"
-        console.print(f"Loaded [green]{len(merged_segments)}[/green] redaction segment(s) from JSON.")
-    else:
-        rapidocr_cuda = False
-        if ocr_engine == OcrEngine.TESSERACT:
-            ocr_lang = configure_tesseract()
-            console.print(f"[bold]OCR Engine:[/bold] tesseract ({ocr_lang})")
-        else:
-            ocr_lang = "ch+en"
-            rapidocr_cuda = probe_rapidocr_cuda() if use_gpu else False
-            accel_label = "GPU CUDA" if rapidocr_cuda else "CPU"
-            console.print(f"[bold]OCR Engine:[/bold] rapidocr ({ocr_lang}, {accel_label})")
+            # 1. Initialize offline dependencies
+            with tracer.start_as_current_span("preflight.init") as preflight_span:
+                ffmpeg_exe = check_ffmpeg_available()
+                encoder = select_video_encoder(ffmpeg_exe) if use_gpu else "libx264"
+                preflight_span.set_attribute("encoder", encoder)
+                console.print(f"[bold]Encoder:[/bold] {encoder}")
 
-        effective_ocr_scale = (
-            ocr_scale
-            if ocr_scale is not None
-            else (1.0 if ocr_engine == OcrEngine.RAPIDOCR else 2.0)
-        )
+                checkpoint_path: Optional[Path] = None
+                guard: Optional[LlmPiiGuard] = None
+                preserved_llm_guard: Optional[dict[str, object]] = None
+                rapidocr_cuda = False
+                effective_ocr_scale = 1.0
+                analyzer = None
+                target_entities: list[str] = []
 
-        terms = load_custom_terms(custom_terms)
-        if terms:
-            console.print(f"[bold]Custom Terms Loaded:[/bold] {len(terms)} term(s)")
+                if segments_json is not None:
+                    console.print(
+                        f"[bold]Masking JSON:[/bold] {segments_json} (skipping OCR/Presidio)"
+                    )
+                    payload = json.loads(segments_json.read_text(encoding="utf-8"))
+                    raw_items = (
+                        payload["segments"]
+                        if isinstance(payload, dict) and "segments" in payload
+                        else payload
+                    )
+                    if not isinstance(raw_items, list):
+                        raise typer.BadParameter(
+                            "segments-json must be a JSON list of segments or a report dict with 'segments'."
+                        )
+                    ocr_lang = "manual-json"
+                    if isinstance(payload, dict):
+                        if isinstance(payload.get("llm_guard"), dict):
+                            preserved_llm_guard = payload["llm_guard"]
+                        if isinstance(payload.get("ocr_languages"), str) and payload["ocr_languages"]:
+                            ocr_lang = payload["ocr_languages"]
+                    merged_segments = [RedactionSegment.model_validate(item) for item in raw_items]
+                    entity_counts: dict[str, int] = {}
+                    for seg in merged_segments:
+                        for ent in (seg.entity_types or ["MANUAL"]):
+                            entity_counts[ent] = entity_counts.get(ent, 0) + 1
 
-        analyzer, target_entities = build_analyzer(
-            custom_terms=terms,
-            redact_module_codes=redact_module_codes,
-            include_person=not no_person,
-        )
+                    cap = cv2.VideoCapture(str(input_video))
+                    if not cap.isOpened():
+                        raise RuntimeError(f"Failed to open video file: {input_video}")
+                    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0) or 30.0
+                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    cap.release()
+                    duration_sec = total_frames / fps if total_frames > 0 else 0.0
+                    metadata = VideoMetadata(
+                        input_file=str(input_video),
+                        output_file=str(output_video),
+                        width=width,
+                        height=height,
+                        fps=round(fps, 4),
+                        duration_sec=round(duration_sec, 4),
+                        total_frames=total_frames,
+                        sampled_frames=0,
+                    )
+                    preflight_span.set_attribute("ocr_lang", ocr_lang)
+                    console.print(
+                        f"Loaded [green]{len(merged_segments)}[/green] redaction segment(s) from JSON."
+                    )
+                else:
+                    if ocr_engine == OcrEngine.TESSERACT:
+                        ocr_lang = configure_tesseract()
+                        console.print(f"[bold]OCR Engine:[/bold] tesseract ({ocr_lang})")
+                    else:
+                        ocr_lang = "ch+en"
+                        rapidocr_cuda = probe_rapidocr_cuda() if use_gpu else False
+                        accel_label = "GPU CUDA" if rapidocr_cuda else "CPU"
+                        console.print(
+                            f"[bold]OCR Engine:[/bold] rapidocr ({ocr_lang}, {accel_label})"
+                        )
+                    preflight_span.set_attribute("ocr_engine", ocr_engine.value)
+                    preflight_span.set_attribute("ocr_lang", ocr_lang)
+                    preflight_span.set_attribute("use_cuda", rapidocr_cuda)
 
-        if llm_guard:
-            # Reuse the GPU signals the pipeline already gathered; --no-gpu forces CPU
-            gpu_detected = use_gpu and (
-                encoder == "h264_nvenc" or rapidocr_cuda or shutil.which("nvidia-smi") is not None
-            )
-            guard = LlmPiiGuard(
-                model=llm_guard_model,
-                try_gpu=gpu_detected,
-                policy=load_llm_guard_policy(llm_guard_prompt),
-            )
-            console.print(
-                f"[bold]LLM Guard:[/bold] {guard.model} via Google ADK on LiteRT-LM "
-                f"({guard.backend}, in-process, prompt: {guard.prompt_id})"
-            )
+                    effective_ocr_scale = (
+                        ocr_scale
+                        if ocr_scale is not None
+                        else (1.0 if ocr_engine == OcrEngine.RAPIDOCR else 2.0)
+                    )
 
-        cpu_total = os.cpu_count() or 4
-        if ocr_engine == OcrEngine.RAPIDOCR:
-            max_auto_cap = 2 if rapidocr_cuda else min(cpu_total, 8)
-        else:
-            max_auto_cap = cpu_total
-        worker_desc = (
-            f"auto (2..{max_auto_cap}, starting at {max(2, min(max_auto_cap, max_auto_cap // 2))})"
-            if workers == 0
-            else str(workers)
-        )
-        console.print(
-            f"[bold]Workers:[/bold] {worker_desc} | "
-            f"[bold]Sampling:[/bold] {'disabled (all frames)' if no_sample else f'{sample_fps} fps (scene_threshold={scene_threshold})'}"
-        )
+                    terms = load_custom_terms(custom_terms)
+                    if terms:
+                        console.print(f"[bold]Custom Terms Loaded:[/bold] {len(terms)} term(s)")
 
-        # 2 & 3. Stream frames, run multi-threaded OCR + Presidio PII detection
-        preview_dir = Path("./debug_redactions")
-        checkpoint_path = output_video.with_name(f"{input_video.stem}_redaction_checkpoint.jsonl")
-        raw_segments, entity_counts, metadata = process_video_frames_parallel(
-            video_path=input_video,
-            analyzer=analyzer,
-            entities=target_entities,
-            ocr_lang=ocr_lang,
-            padding_px=padding,
-            min_score=min_score,
-            sample_fps=sample_fps,
-            scene_threshold=scene_threshold,
-            no_sample=no_sample,
-            workers=workers,
-            preview_frames=preview_frames,
-            preview_dir=preview_dir,
-            checkpoint_path=checkpoint_path,
-            resume=resume,
-            ocr_scale=effective_ocr_scale,
-            ocr_engine=ocr_engine,
-            use_cuda=rapidocr_cuda,
-            llm_guard=guard,
-        )
-        metadata.output_file = str(output_video)
-        if guard is not None:
-            guard.close()
-        if guard is not None and guard.unparsed_lines:
-            console.print(
-                f"[yellow]LLM guard:[/yellow] {guard.unparsed_lines} line(s) got no usable "
-                "model answer and were covered by the regex/NER recognizers only."
-            )
-        console.print(
-            f"Processed [cyan]{metadata.sampled_frames}[/cyan] frames "
-            f"out of {metadata.total_frames} total frames ({metadata.duration_sec:.2f}s)."
-        )
+                    analyzer, target_entities = build_analyzer(
+                        custom_terms=terms,
+                        redact_module_codes=redact_module_codes,
+                        include_person=not no_person,
+                    )
 
-        # 4. Merge intervals (drop isolated 1-2 frame OCR flicker when processing all frames)
-        min_duration_sec = (2.5 / max(metadata.fps, 1.0)) if no_sample else 0.0
-        merged_segments = merge_redaction_intervals(
-            raw_segments,
-            min_duration_sec=min_duration_sec,
-        )
-        console.print(
-            f"Merged [yellow]{len(raw_segments)}[/yellow] raw detections into "
-            f"[green]{len(merged_segments)}[/green] continuous redaction segments."
-        )
+                    if llm_guard:
+                        # Reuse the GPU signals the pipeline already gathered; --no-gpu forces CPU
+                        gpu_detected = use_gpu and (
+                            encoder == "h264_nvenc"
+                            or rapidocr_cuda
+                            or shutil.which("nvidia-smi") is not None
+                        )
+                        guard = LlmPiiGuard(
+                            model=llm_guard_model,
+                            try_gpu=gpu_detected,
+                            policy=load_llm_guard_policy(llm_guard_prompt),
+                            tracer=tracer,
+                        )
+                        preflight_span.set_attribute("guard_model", guard.model)
+                        preflight_span.set_attribute("guard_runtime", f"litert-lm ({guard.backend})")
+                        preflight_span.set_attribute("guard_policy", guard.prompt_id)
+                        console.print(
+                            f"[bold]LLM Guard:[/bold] {guard.model} via Google ADK on LiteRT-LM "
+                            f"({guard.backend}, in-process, prompt: {guard.prompt_id})"
+                        )
 
-    # 5. Render video with FFmpeg
-    console.print(f"[bold]Rendering redacted video ({mode.value} mode)...[/bold]")
-    render_redacted_video(
-        ffmpeg_exe=ffmpeg_exe,
-        input_video=input_video,
-        output_video=output_video,
-        segments=merged_segments,
-        mode=mode,
-        encoder=encoder,
-        box_color=box_color,
-        duration_sec=metadata.duration_sec,
-        quality=quality,
-    )
+            preview_dir = Path("./debug_redactions")
+            if segments_json is None:
+                try:
+                    cpu_total = os.cpu_count() or 4
+                    if ocr_engine == OcrEngine.RAPIDOCR:
+                        max_auto_cap = 2 if rapidocr_cuda else min(cpu_total, 8)
+                    else:
+                        max_auto_cap = cpu_total
+                    worker_desc = (
+                        f"auto (2..{max_auto_cap}, starting at {max(2, min(max_auto_cap, max_auto_cap // 2))})"
+                        if workers == 0
+                        else str(workers)
+                    )
+                    console.print(
+                        f"[bold]Workers:[/bold] {worker_desc} | "
+                        f"[bold]Sampling:[/bold] {'disabled (all frames)' if no_sample else f'{sample_fps} fps (scene_threshold={scene_threshold})'}"
+                    )
 
-    # 6. Write privacy-safe JSON audit report
-    report = AuditReport(
-        generated_at_utc=datetime.now(timezone.utc).isoformat(),
-        mode=mode,
-        encoder=encoder,
-        ocr_languages=ocr_lang,
-        padding_px=padding,
-        sample_fps=sample_fps,
-        scene_threshold=scene_threshold,
-        video=metadata,
-        entity_summary=dict(sorted(entity_counts.items())),
-        total_redaction_segments=len(merged_segments),
-        segments=merged_segments,
-        llm_guard=guard.summary() if guard is not None else None,
-    )
-    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-    if checkpoint_path is not None:
-        checkpoint_path.unlink(missing_ok=True)
+                    # 2 & 3. Stream frames, run multi-threaded OCR + Presidio PII detection
+                    checkpoint_path = output_video.with_name(
+                        f"{input_video.stem}_redaction_checkpoint.jsonl"
+                    )
+                    raw_segments, entity_counts, metadata = process_video_frames_parallel(
+                        video_path=input_video,
+                        analyzer=analyzer,
+                        entities=target_entities,
+                        ocr_lang=ocr_lang,
+                        padding_px=padding,
+                        min_score=min_score,
+                        sample_fps=sample_fps,
+                        scene_threshold=scene_threshold,
+                        no_sample=no_sample,
+                        workers=workers,
+                        preview_frames=preview_frames,
+                        preview_dir=preview_dir,
+                        checkpoint_path=checkpoint_path,
+                        resume=resume,
+                        ocr_scale=effective_ocr_scale,
+                        ocr_engine=ocr_engine,
+                        use_cuda=rapidocr_cuda,
+                        llm_guard=guard,
+                        tracer=tracer,
+                    )
+                    metadata.output_file = str(output_video)
+                finally:
+                    if guard is not None:
+                        guard.close()
+                if guard is not None and guard.unparsed_lines:
+                    console.print(
+                        f"[yellow]LLM guard:[/yellow] {guard.unparsed_lines} line(s) got no usable "
+                        "model answer and were covered by the regex/NER recognizers only."
+                    )
+                console.print(
+                    f"Processed [cyan]{metadata.sampled_frames}[/cyan] frames "
+                    f"out of {metadata.total_frames} total frames ({metadata.duration_sec:.2f}s)."
+                )
 
-    console.print(f"[bold green]Done![/bold green]")
-    console.print(f"  Redacted Video: {output_video}")
-    console.print(f"  Audit Report:   {report_path}")
-    if preview_frames:
-        console.print(f"  Debug Previews: {preview_dir.resolve()}")
+                # 4. Merge intervals (drop isolated 1-2 frame OCR flicker when processing all frames)
+                min_duration_sec = (2.5 / max(metadata.fps, 1.0)) if no_sample else 0.0
+                with tracer.start_as_current_span("intervals.merge") as merge_span:
+                    pre_drop = merge_redaction_intervals(
+                        raw_segments,
+                        min_duration_sec=0.0,
+                    )
+                    merged_segments = (
+                        _drop_isolated_flicker(pre_drop, min_duration_sec, 0.10)
+                        if min_duration_sec > 0.0
+                        else pre_drop
+                    )
+                    flicker_dropped = len(pre_drop) - len(merged_segments)
+                    merge_span.set_attribute("raw_detections", len(raw_segments))
+                    merge_span.set_attribute("merged_segments", len(merged_segments))
+                    merge_span.set_attribute("flicker_dropped", flicker_dropped)
+                console.print(
+                    f"Merged [yellow]{len(raw_segments)}[/yellow] raw detections into "
+                    f"[green]{len(merged_segments)}[/green] continuous redaction segments."
+                )
+
+            # 5. Render video with FFmpeg
+            console.print(f"[bold]Rendering redacted video ({mode.value} mode)...[/bold]")
+            with tracer.start_as_current_span("ffmpeg.render") as render_span:
+                render_span.set_attribute("encoder", encoder)
+                render_span.set_attribute("cq", quality)
+                render_span.set_attribute("segments", len(merged_segments))
+                render_redacted_video(
+                    ffmpeg_exe=ffmpeg_exe,
+                    input_video=input_video,
+                    output_video=output_video,
+                    segments=merged_segments,
+                    mode=mode,
+                    encoder=encoder,
+                    box_color=box_color,
+                    duration_sec=metadata.duration_sec,
+                    quality=quality,
+                )
+                output_bytes = output_video.stat().st_size if output_video.exists() else 0
+                render_span.set_attribute("output_bytes", output_bytes)
+
+            # 6. Write privacy-safe JSON audit report
+            with tracer.start_as_current_span("audit_report.write") as report_span:
+                report = AuditReport(
+                    generated_at_utc=datetime.now(timezone.utc).isoformat(),
+                    mode=mode,
+                    encoder=encoder,
+                    ocr_languages=ocr_lang,
+                    padding_px=padding,
+                    sample_fps=sample_fps,
+                    scene_threshold=scene_threshold,
+                    video=metadata,
+                    entity_summary=dict(sorted(entity_counts.items())),
+                    total_redaction_segments=len(merged_segments),
+                    segments=merged_segments,
+                    llm_guard=guard.summary() if guard is not None else preserved_llm_guard,
+                )
+                report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+                report_span.set_attribute("output_file", report_path.name)
+                report_span.set_attribute("total_redaction_segments", len(merged_segments))
+            if checkpoint_path is not None:
+                checkpoint_path.unlink(missing_ok=True)
+
+            console.print(f"[bold green]Done![/bold green]")
+            console.print(f"  Redacted Video: {output_video}")
+            console.print(f"  Audit Report:   {report_path}")
+            if active_trace_path is not None:
+                console.print(f"  OTel Trace:     {active_trace_path}")
+            if preview_frames:
+                console.print(f"  Debug Previews: {preview_dir.resolve()}")
 
 
 if __name__ == "__main__":
