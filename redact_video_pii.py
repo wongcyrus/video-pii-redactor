@@ -165,15 +165,76 @@ class _NoOpTracer:
 _NOOP_TRACER = _NoOpTracer()
 
 
+class TraceFormat(str, Enum):
+    JSONL = "jsonl"
+    PERFETTO = "perfetto"
+    BOTH = "both"
+
+
+def _resolve_trace_paths(
+    output_video: Path,
+    trace_output: Optional[Path],
+    trace_format: TraceFormat,
+) -> tuple[Optional[Path], Optional[Path]]:
+    """Resolve (jsonl_path, perfetto_path) from --trace-output and --trace-format."""
+    if trace_output is None:
+        jsonl_cand = output_video.with_name(f"{output_video.stem}_redaction_trace.jsonl")
+        perfetto_cand = output_video.with_name(f"{output_video.stem}_redaction_trace.perfetto.json")
+    else:
+        name = trace_output.name
+        if name.endswith(".perfetto.json"):
+            base = name[: -len(".perfetto.json")]
+            jsonl_cand = trace_output.with_name(f"{base}.jsonl")
+            perfetto_cand = trace_output
+        elif trace_output.suffix.lower() == ".jsonl":
+            jsonl_cand = trace_output
+            perfetto_cand = trace_output.with_suffix(".perfetto.json")
+        else:
+            jsonl_cand = trace_output.with_name(f"{trace_output.stem}.jsonl")
+            perfetto_cand = trace_output.with_name(f"{trace_output.stem}.perfetto.json")
+    return (
+        jsonl_cand if trace_format in (TraceFormat.JSONL, TraceFormat.BOTH) else None,
+        perfetto_cand if trace_format in (TraceFormat.PERFETTO, TraceFormat.BOTH) else None,
+    )
+
+
+def _perfetto_lane_and_cat(name: str) -> tuple[int, str]:
+    """Map a span name to a readable Perfetto swimlane (tid) and category."""
+    if name == "ffmpeg.render":
+        return 1, "ffmpeg"
+    if name in (
+        "video_pii_redact.run",
+        "preflight.init",
+        "frames.process",
+        "intervals.merge",
+        "audit_report.write",
+    ):
+        return 1, "pipeline"
+    if name in ("ocr.frame", "ocr.infer"):
+        return 2, "ocr"
+    if name == "presidio.analyze":
+        return 2, "presidio"
+    if name == "llm_guard.batch" or name.startswith(
+        ("invoke_workflow", "invoke_agent", "generate_content", "call_llm")
+    ):
+        return 3, "adk_gemma"
+    return 4, "other"
+
+
 @contextmanager
-def _trace_session(enabled: bool, trace_path: Optional[Path]):
+def _trace_session(
+    enabled: bool,
+    jsonl_path: Optional[Path] = None,
+    perfetto_path: Optional[Path] = None,
+):
     """
-    Configure a privacy-safe local JSONL OpenTelemetry TracerProvider when enabled.
-    Yields (tracer, effective_trace_path). Never sends telemetry over the network and
-    falls back to a no-op tracer with a warning if opentelemetry-sdk is missing.
+    Configure a privacy-safe local OpenTelemetry TracerProvider exporting JSONL
+    and/or Google Perfetto Chrome Trace Event JSON when enabled.
+    Yields (tracer, active_jsonl_path, active_perfetto_path). Never sends telemetry
+    over the network and falls back to a no-op tracer if opentelemetry-sdk is missing.
     """
-    if not enabled or trace_path is None:
-        yield _NOOP_TRACER, None
+    if not enabled or (jsonl_path is None and perfetto_path is None):
+        yield _NOOP_TRACER, None, None
         return
 
     # Force ADK / GenAI content capture off before any ADK agent execution
@@ -195,7 +256,7 @@ def _trace_session(enabled: bool, trace_path: Optional[Path]):
             "Install with: python -m pip install opentelemetry-api opentelemetry-sdk. "
             "Continuing without tracing."
         )
-        yield _NOOP_TRACER, None
+        yield _NOOP_TRACER, None, None
         return
 
     class PrivacyScrubSpanProcessor(SpanProcessor):
@@ -230,6 +291,28 @@ def _trace_session(enabled: bool, trace_path: Optional[Path]):
         def force_flush(self, timeout_millis: int = 30000) -> bool:
             return True
 
+    def _span_to_record(span) -> dict[str, object]:
+        ctx = span.get_span_context()
+        parent = span.parent
+        start_ns = span.start_time
+        end_ns = span.end_time
+        dur_ms = (
+            round((end_ns - start_ns) / 1_000_000.0, 3)
+            if start_ns is not None and end_ns is not None
+            else 0.0
+        )
+        return {
+            "trace_id": f"{ctx.trace_id:032x}",
+            "span_id": f"{ctx.span_id:016x}",
+            "parent_span_id": f"{parent.span_id:016x}" if parent else None,
+            "name": _scrub_trace_paths(span.name),
+            "start_time_ns": start_ns,
+            "end_time_ns": end_ns,
+            "duration_ms": dur_ms,
+            "status": span.status.status_code.name if span.status else "UNSET",
+            "attributes": _scrub_trace_attributes(span.attributes),
+        }
+
     class JsonlSpanExporter(SpanExporter):
         """Write one privacy-scrubbed JSON object per completed span to a local JSONL file."""
 
@@ -244,26 +327,7 @@ def _trace_session(enabled: bool, trace_path: Optional[Path]):
                 if self._fh.closed:
                     return SpanExportResult.FAILURE
                 for span in spans:
-                    ctx = span.get_span_context()
-                    parent = span.parent
-                    start_ns = span.start_time
-                    end_ns = span.end_time
-                    dur_ms = (
-                        round((end_ns - start_ns) / 1_000_000.0, 3)
-                        if start_ns is not None and end_ns is not None
-                        else 0.0
-                    )
-                    record = {
-                        "trace_id": f"{ctx.trace_id:032x}",
-                        "span_id": f"{ctx.span_id:016x}",
-                        "parent_span_id": f"{parent.span_id:016x}" if parent else None,
-                        "name": _scrub_trace_paths(span.name),
-                        "start_time_ns": start_ns,
-                        "end_time_ns": end_ns,
-                        "duration_ms": dur_ms,
-                        "status": span.status.status_code.name if span.status else "UNSET",
-                        "attributes": _scrub_trace_attributes(span.attributes),
-                    }
+                    record = _span_to_record(span)
                     self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
                 self._fh.flush()
             return SpanExportResult.SUCCESS
@@ -280,11 +344,84 @@ def _trace_session(enabled: bool, trace_path: Optional[Path]):
                     self._fh.flush()
             return True
 
+    class PerfettoSpanExporter(SpanExporter):
+        """Write privacy-scrubbed Chrome Trace Event JSON for https://ui.perfetto.dev."""
+
+        def __init__(self, out_path: Path) -> None:
+            self._out_path = out_path
+            self._out_path.parent.mkdir(parents=True, exist_ok=True)
+            self._lock = threading.Lock()
+            self._records: list[dict[str, object]] = []
+            self._written = False
+
+        def export(self, spans) -> SpanExportResult:
+            with self._lock:
+                for span in spans:
+                    self._records.append(_span_to_record(span))
+            return SpanExportResult.SUCCESS
+
+        def _flush_file(self) -> None:
+            valid_starts = [
+                int(r["start_time_ns"])
+                for r in self._records
+                if isinstance(r.get("start_time_ns"), int)
+            ]
+            origin_ns = min(valid_starts) if valid_starts else 0
+            events: list[dict[str, object]] = [
+                {"ph": "M", "pid": 1, "name": "process_name", "args": {"name": "video-pii-redactor"}},
+                {"ph": "M", "pid": 1, "tid": 1, "name": "thread_name", "args": {"name": "01 Pipeline Stages"}},
+                {"ph": "M", "pid": 1, "tid": 2, "name": "thread_name", "args": {"name": "02 OCR & Presidio"}},
+                {"ph": "M", "pid": 1, "tid": 3, "name": "thread_name", "args": {"name": "03 Gemma 4 / Google ADK"}},
+                {"ph": "M", "pid": 1, "tid": 4, "name": "thread_name", "args": {"name": "04 Other"}},
+            ]
+            for r in sorted(self._records, key=lambda item: int(item.get("start_time_ns") or 0)):
+                name = str(r["name"])
+                tid, cat = _perfetto_lane_and_cat(name)
+                start_ns = int(r["start_time_ns"]) if isinstance(r.get("start_time_ns"), int) else origin_ns
+                end_ns = int(r["end_time_ns"]) if isinstance(r.get("end_time_ns"), int) else start_ns
+                ts_us = max(0, (start_ns - origin_ns) // 1000)
+                dur_us = max(1, (end_ns - start_ns) // 1000)
+                args: dict[str, object] = {
+                    "trace_id": r["trace_id"],
+                    "span_id": r["span_id"],
+                    "parent_span_id": r["parent_span_id"],
+                    "status": r["status"],
+                }
+                if isinstance(r.get("attributes"), dict):
+                    args.update(r["attributes"])
+                events.append(
+                    {
+                        "name": name,
+                        "cat": cat,
+                        "ph": "X",
+                        "pid": 1,
+                        "tid": tid,
+                        "ts": ts_us,
+                        "dur": dur_us,
+                        "args": args,
+                    }
+                )
+            payload = {"traceEvents": events, "displayTimeUnit": "ms"}
+            self._out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            self._written = True
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            with self._lock:
+                self._flush_file()
+            return True
+
+        def shutdown(self) -> None:
+            with self._lock:
+                if not self._written:
+                    self._flush_file()
+
     resource = Resource.create({"service.name": "video-pii-redactor"})
     provider = TracerProvider(resource=resource)
     provider.add_span_processor(PrivacyScrubSpanProcessor())
-    exporter = JsonlSpanExporter(trace_path)
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    if jsonl_path is not None:
+        provider.add_span_processor(SimpleSpanProcessor(JsonlSpanExporter(jsonl_path)))
+    if perfetto_path is not None:
+        provider.add_span_processor(SimpleSpanProcessor(PerfettoSpanExporter(perfetto_path)))
 
     existing_provider = otel_trace.get_tracer_provider()
     if isinstance(existing_provider, otel_trace.ProxyTracerProvider):
@@ -294,7 +431,7 @@ def _trace_session(enabled: bool, trace_path: Optional[Path]):
         tracer = provider.get_tracer("video_pii_redactor")
 
     try:
-        yield tracer, trace_path
+        yield tracer, jsonl_path, perfetto_path
     finally:
         try:
             provider.force_flush()
@@ -1717,16 +1854,27 @@ class LlmPiiGuard:
             pos = haystack.find(target, pos + len(target))
         return spans
 
-    def _check_batch(self, batch: list[str], cache_hits: int = 0) -> None:
+    def _check_batch(
+        self,
+        batch: list[str],
+        cache_hits: int = 0,
+        frame_idx: Optional[int] = None,
+        total_lines: Optional[int] = None,
+    ) -> None:
         numbered_lines = [
             f"{i}: {re.sub(r'[\r\n]+', ' ', line)}" for i, line in enumerate(batch, start=1)
         ]
         prompt = "\n".join(numbered_lines)
         tracer = getattr(self, "_tracer", _NOOP_TRACER)
         parsed: Optional[_GuardOutput] = None
+        t_start = time.monotonic()
         with tracer.start_as_current_span("llm_guard.batch") as batch_span:
+            if frame_idx is not None:
+                batch_span.set_attribute("frame_idx", frame_idx)
+            batch_span.set_attribute("total_lines", total_lines if total_lines is not None else len(batch))
             batch_span.set_attribute("batch_size", len(batch))
             batch_span.set_attribute("cache_hits", cache_hits)
+            batch_span.set_attribute("uncached_lines", len(batch))
             batch_span.set_attribute("model", getattr(self, "model", ""))
             batch_span.set_attribute("runtime", f"litert-lm ({getattr(self, 'backend', 'unknown')})")
             parent_ctx = None
@@ -1763,6 +1911,8 @@ class LlmPiiGuard:
                     self.unique_lines_checked += 1
                     self.spans_found += len(spans)
                     batch_spans += len(spans)
+                dur_ms = round((time.monotonic() - t_start) * 1000.0, 3)
+                batch_span.set_attribute("duration_ms", dur_ms)
                 batch_span.set_attribute("unique_lines_checked", self.unique_lines_checked)
                 batch_span.set_attribute("spans_found", batch_spans)
                 batch_span.set_attribute("unparsed_lines", self.unparsed_lines)
@@ -1771,17 +1921,23 @@ class LlmPiiGuard:
                 # Cache the miss so a line the model cannot answer is not retried every frame
                 self._cache[batch[0]] = []
                 self.unparsed_lines += 1
+                dur_ms = round((time.monotonic() - t_start) * 1000.0, 3)
+                batch_span.set_attribute("duration_ms", dur_ms)
                 batch_span.set_attribute("unique_lines_checked", self.unique_lines_checked)
                 batch_span.set_attribute("spans_found", 0)
                 batch_span.set_attribute("unparsed_lines", self.unparsed_lines)
                 return
+            batch_span.set_attribute("duration_ms", round((time.monotonic() - t_start) * 1000.0, 3))
         mid = len(batch) // 2
-        self._check_batch(batch[:mid])
-        self._check_batch(batch[mid:])
+        self._check_batch(batch[:mid], frame_idx=frame_idx, total_lines=len(batch[:mid]))
+        self._check_batch(batch[mid:], frame_idx=frame_idx, total_lines=len(batch[mid:]))
 
-    def find_spans(self, lines: list[str]) -> dict[str, list[tuple[int, int]]]:
+    def find_spans(
+        self, lines: list[str], frame_idx: Optional[int] = None
+    ) -> dict[str, list[tuple[int, int]]]:
         """Return PII character spans for each line, querying the model for unseen lines."""
         with self._lock:
+            t0 = time.monotonic()
             unique_lines = list(dict.fromkeys(lines))
             cache_hits = sum(1 for ln in unique_lines if ln in self._cache)
             pending = [
@@ -1797,7 +1953,15 @@ class LlmPiiGuard:
                 self._check_batch(
                     pending[i : i + self.batch_lines],
                     cache_hits=cache_hits if i == 0 else 0,
+                    frame_idx=frame_idx,
+                    total_lines=len(unique_lines),
                 )
+            self.last_call_stats = {
+                "total_lines": len(unique_lines),
+                "cache_hits": cache_hits,
+                "uncached_lines": len(pending),
+                "duration_ms": round((time.monotonic() - t0) * 1000.0, 3),
+            }
             return {ln: self._cache.get(ln, []) for ln in lines}
 
     def summary(self) -> dict[str, object]:
@@ -1821,14 +1985,22 @@ def _analyze_ocr_lines(
     min_score: float,
     llm_guard: Optional[LlmPiiGuard] = None,
     tracer: Optional[object] = None,
+    frame_idx: Optional[int] = None,
+    frame_metrics: Optional[dict[str, object]] = None,
 ) -> list[FrameDetection]:
     """Run Presidio entity analysis on extracted OCR lines and build padded boxes."""
     detections: list[FrameDetection] = []
     active_tracer = tracer if tracer is not None else _NOOP_TRACER
 
     normalized = [_normalize_ocr_text(raw) for raw, _ in ocr_lines]
-    guard_spans = llm_guard.find_spans(normalized) if llm_guard is not None else {}
+    llm_guard_ms = 0.0
+    guard_spans: dict[str, list[tuple[int, int]]] = {}
+    if llm_guard is not None:
+        t_guard = time.monotonic()
+        guard_spans = llm_guard.find_spans(normalized, frame_idx=frame_idx)
+        llm_guard_ms = round((time.monotonic() - t_guard) * 1000.0, 3)
 
+    t_presidio = time.monotonic()
     with active_tracer.start_as_current_span("presidio.analyze") as presidio_span:
         presidio_span.set_attribute("ocr_lines", len(normalized))
         for line_text, (_, tokens) in zip(normalized, ocr_lines):
@@ -1895,6 +2067,16 @@ def _analyze_ocr_lines(
                         )
                     )
         presidio_span.set_attribute("detections", len(detections))
+
+    presidio_ms = round((time.monotonic() - t_presidio) * 1000.0, 3)
+    if frame_metrics is not None:
+        frame_metrics["presidio_ms"] = presidio_ms
+        frame_metrics["llm_guard_ms"] = llm_guard_ms
+        if llm_guard is not None and hasattr(llm_guard, "last_call_stats"):
+            stats = llm_guard.last_call_stats
+            frame_metrics["total_lines"] = stats.get("total_lines", 0)
+            frame_metrics["cache_hits"] = stats.get("cache_hits", 0)
+            frame_metrics["uncached_lines"] = stats.get("uncached_lines", 0)
 
     return detections
 
@@ -2207,14 +2389,21 @@ def process_video_frames_parallel(
             f_idx, ts, preview_img = in_flight.pop(fut)
             ocr_lines, ocr_start_ns, ocr_end_ns = fut.result()
             ocr_frames_processed += 1
+            ocr_ms = round((ocr_end_ns - ocr_start_ns) / 1_000_000.0, 3)
+            token_count = sum(len(toks) for _, toks in ocr_lines)
+            frame_metrics: dict[str, object] = {}
             with active_tracer.start_as_current_span("ocr.frame") as frame_span:
                 frame_span.set_attribute("frame_idx", f_idx)
+                frame_span.set_attribute("timestamp_sec", round(ts, 4))
                 frame_span.set_attribute("ocr_lines", len(ocr_lines))
+                frame_span.set_attribute("token_count", token_count)
+                frame_span.set_attribute("ocr_ms", ocr_ms)
                 infer_span = active_tracer.start_span("ocr.infer", start_time=ocr_start_ns)
                 infer_span.set_attribute("frame_idx", f_idx)
                 infer_span.set_attribute("ocr_engine", ocr_engine.value)
                 infer_span.set_attribute("ocr_lines", len(ocr_lines))
-                infer_span.set_attribute("duration_ms", round((ocr_end_ns - ocr_start_ns) / 1_000_000.0, 3))
+                infer_span.set_attribute("token_count", token_count)
+                infer_span.set_attribute("duration_ms", ocr_ms)
                 infer_span.end(end_time=ocr_end_ns)
                 detections = _analyze_ocr_lines(
                     ocr_lines=ocr_lines,
@@ -2226,7 +2415,11 @@ def process_video_frames_parallel(
                     min_score=min_score,
                     llm_guard=llm_guard,
                     tracer=active_tracer,
+                    frame_idx=f_idx,
+                    frame_metrics=frame_metrics,
                 )
+                for mk, mv in frame_metrics.items():
+                    frame_span.set_attribute(mk, mv)
                 frame_span.set_attribute("detections", len(detections))
             if detections and preview_frames and preview_img is not None:
                 save_debug_preview(
@@ -3027,22 +3220,28 @@ def main(
     trace: bool = typer.Option(
         False,
         "--trace",
-        help="Write privacy-safe OpenTelemetry spans (including scrubbed Google ADK spans) to <name>_redaction_trace.jsonl.",
+        help="Write privacy-safe OpenTelemetry spans (JSONL and/or Perfetto trace JSON for ui.perfetto.dev).",
     ),
     trace_output: Optional[Path] = typer.Option(
         None,
         "--trace-output",
-        help="Optional path for the JSONL trace file (defaults to <output_stem>_redaction_trace.jsonl; implies --trace).",
+        help="Optional path for the trace file (derives sibling .jsonl/.perfetto.json; implies --trace).",
+    ),
+    trace_format: TraceFormat = typer.Option(
+        TraceFormat.BOTH,
+        "--trace-format",
+        case_sensitive=False,
+        help="Trace output format: 'jsonl', 'perfetto' (ui.perfetto.dev), or 'both'.",
     ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
     output_video = output or input_video.with_name(f"{input_video.stem}_redacted.mp4")
     report_path = input_video.with_name(f"{input_video.stem}_redaction_report.json")
     trace_enabled = trace or (trace_output is not None)
-    resolved_trace_path = (
-        trace_output
-        if trace_output is not None
-        else output_video.with_name(f"{output_video.stem}_redaction_trace.jsonl")
+    jsonl_trace_path, perfetto_trace_path = _resolve_trace_paths(
+        output_video=output_video,
+        trace_output=trace_output,
+        trace_format=trace_format,
     )
 
     console.print(f"[bold]Input:[/bold]  {input_video}")
@@ -3053,7 +3252,11 @@ def main(
     if segments_json is not None and llm_guard:
         raise typer.BadParameter("--segments-json cannot be combined with --llm-guard.")
 
-    with _trace_session(trace_enabled, resolved_trace_path) as (tracer, active_trace_path):
+    with _trace_session(
+        trace_enabled,
+        jsonl_path=jsonl_trace_path,
+        perfetto_path=perfetto_trace_path,
+    ) as (tracer, active_jsonl_path, active_perfetto_path):
         with tracer.start_as_current_span("video_pii_redact.run") as root_span:
             root_span.set_attribute("input_file", input_video.name)
             root_span.set_attribute("output_file", output_video.name)
@@ -3302,8 +3505,10 @@ def main(
             console.print(f"[bold green]Done![/bold green]")
             console.print(f"  Redacted Video: {output_video}")
             console.print(f"  Audit Report:   {report_path}")
-            if active_trace_path is not None:
-                console.print(f"  OTel Trace:     {active_trace_path}")
+            if active_jsonl_path is not None:
+                console.print(f"  OTel Trace (JSONL):    {active_jsonl_path}")
+            if active_perfetto_path is not None:
+                console.print(f"  OTel Trace (Perfetto): {active_perfetto_path}")
             if preview_frames:
                 console.print(f"  Debug Previews: {preview_dir.resolve()}")
 
