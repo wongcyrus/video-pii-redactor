@@ -13,8 +13,8 @@ Built for educators, engineers, and developer advocates working with bilingual (
 
 > **Read the engineering deep dives:**
 > - [Part 1 — Privacy-First Video PII Redaction with Google Antigravity and Gemini](docs/devto_google_developer_blog.md) ([Dev.to](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3))
-> - [Part 2 — Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](docs/devto_google_developer_blog_2.md)
-> - [Part 3 — Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](docs/devto_google_developer_blog_3.md)
+> - [Part 2 — Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](docs/devto_google_developer_blog_2.md) ([Dev.to](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8))
+> - [Part 3 — Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](docs/devto_google_developer_blog_3.md) ([Dev.to](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao))
 
 ---
 

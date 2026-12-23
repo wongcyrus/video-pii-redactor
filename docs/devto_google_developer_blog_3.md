@@ -1,7 +1,7 @@
 ---
 title: "Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto"
 series: "Privacy-First Video PII Redaction"
-published: false
+published: true
 description: "How we traced a local OCR + Gemma 4 + Google ADK pipeline into OpenTelemetry JSONL and Google Perfetto flamegraphs—with zero raw PII leaking into traces."
 tags: opentelemetry, ai, python, privacy
 cover_image: https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/cover_devto_3.png
@@ -10,8 +10,7 @@ cover_image: https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main
 This is Part 3 of our **Privacy-First Video PII Redaction** series:
 
 - [Part 1: Privacy-First Video PII Redaction with Google Antigravity and Gemini](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3)
-<!-- Note: Replace the Part 2 GitHub link below with the published Dev.to URL once live. -->
-- [Part 2: Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_2.md)
+- [Part 2: Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8)
 
 Once Part 2 added text-aware static-frame reuse, hardened Presidio rules, and an in-process **Gemma 4 E2B** guard (`--llm-guard`) orchestrated by **Google ADK**, a single 23.45-second 1080p60 clip took **`6m 27s`** on an NVIDIA RTX A5000.
 
@@ -175,7 +174,7 @@ Before sharing or analyzing any trace, we ran an automated privacy scan across *
 Across three posts, we went from a simple offline screen-recording redactor to a **five-layer, observable, privacy-first local AI pipeline**:
 
 1. **[Part 1](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3):** 100% local edge redaction orchestrated by **Google Antigravity Skills** and verified with **Gemini** multimodal `read_file`.
-2. **[Part 2](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_2.md):** Hardened post-OCR detection plus an in-process **Gemma 4 E2B** guard built on **Google ADK** + **LiteRT-LM**.
+2. **[Part 2](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8):** Hardened post-OCR detection plus an in-process **Gemma 4 E2B** guard built on **Google ADK** + **LiteRT-LM**.
 3. **Part 3 (this post):** Defense-in-depth **OpenTelemetry** tracing and client-side **Google Perfetto** flamegraphs—proving `0.2%` ADK overhead, `80.3%` line caching, a `~2.8×` cross-frame batching win, and `0` PII leaks.
 
 All source code, `.agents/skills/video-pii-redactor/SKILL.md`, and `llm_guard_prompt.example.txt` are available at **[wongcyrus/video-pii-redactor](https://github.com/wongcyrus/video-pii-redactor)**. Give `--trace` a try on your own recordings, drop the `.perfetto.json` into `ui.perfetto.dev`, and see what your local AI pipeline is *really* spending time on—without leaking a single character of sensitive data.

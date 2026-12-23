@@ -1,7 +1,7 @@
 ---
 title: "Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM"
 series: "Privacy-First Video PII Redaction"
-published: false
+published: true
 description: "What leaked between OCR and Presidio, the post-OCR fixes, and real GPU benchmarks for an in-process Gemma 4 E2B guard built with Google ADK and LiteRT-LM."
 tags: gemini, ai, python, privacy
 cover_image: https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/cover_devto_2.png
@@ -281,6 +281,6 @@ Layers 1–3 never send a pixel or a character of OCR text off your machine. Lay
 
 Explore the full source code, copy [`llm_guard_prompt.example.txt`](https://github.com/wongcyrus/video-pii-redactor/blob/main/llm_guard_prompt.example.txt), and adapt the in-process Google ADK `BaseLlm` + LiteRT-LM pattern to your own privacy-sensitive local workflows in the repository: **[wongcyrus/video-pii-redactor](https://github.com/wongcyrus/video-pii-redactor)**.
 
-**Coming in Part 3:** Adding privacy-safe **OpenTelemetry** tracing across the local pipeline and Google ADK spans—so you can profile frame reuse, OCR, and Gemma 4 E2B batch latencies without ever capturing a single character of raw PII in your trace logs.
+**Continue to [Part 3: Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao):** Adding privacy-safe **OpenTelemetry** tracing across the local pipeline and Google ADK spans—so you can profile frame reuse, OCR, and Gemma 4 E2B batch latencies without ever capturing a single character of raw PII in your trace logs.
 
 Thanks to the readers whose sharp questions drove every fix in this post!
