@@ -1,6 +1,6 @@
 ---
 title: "Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM"
-published: false
+published: true
 description: "One local 2.3 GB Gemma 4 E2B model serving text, native audio, and vision QA on LiteRT-LM—plus the 333-µs FFmpeg bug it caught offline."
 tags: google, gemma, ai, privacy
 series: "Privacy-First Video PII Redaction"
@@ -13,7 +13,7 @@ This is **Part 4** of our **Privacy-First Video PII Redaction** series:
 - [Part 2: Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8)
 - [Part 3: Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao)
 - **Part 4 (this post):** Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM
-- [Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md)
+- [Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://dev.to/gde/scaling-local-google-adk-multi-agent-video-pipelines-live-adk-web-streaming-gpu-vram-eviction--2ii7)
 
 ## Table of Contents
 
@@ -155,7 +155,7 @@ We hardened `.agents/skills/video-pii-redactor/SKILL.md` across nine commits (`9
 - **Continuous Progression Rule (`fb522b9`):** Enforces uninterrupted step-by-step progression across Phase 1 and Phase 2 without dropping into idle waiting prompts.
 - **Strict Benchmark-Before-Pick & Step 4 VLM Pre-Step (`ced7be0`, `49f5c97`, `6726bc8`, `56f8a92`):** Every option displays a real **computed ETA**, unavailable models are omitted automatically, and Phase 2 runs **Step 4** (Automatic VLM Pre-Step: `--benchmark --benchmark-models "vlm"`) *before* **Step 5** (Custom Mode verifier selection: Local Gemma 4 Vision vs. Gemini `read_file`) and **Step 6** (standalone `--vlm-verify-only`).
 
-For the deep dive into the `adk_redactor/` live `adk web` streaming package and GPU systems engineering behind Default Mode, see **[Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md)**.
+For the deep dive into the `adk_redactor/` live `adk web` streaming package and GPU systems engineering behind Default Mode, see **[Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://dev.to/gde/scaling-local-google-adk-multi-agent-video-pipelines-live-adk-web-streaming-gpu-vram-eviction--2ii7)**.
 
 [![Flowchart of the Zero-Guesswork Two-Phase Google Antigravity Skill showing Step 1 automatic pre-steps (--benchmark --scan-static), Step 2 1-Click Default Mode vs Custom Mode, Step 3 redaction pass, Step 4 automatic VLM pre-step benchmark, Step 5 Custom Mode verifier selection, and Step 6 standalone --vlm-verify-only.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/zero_guesswork_skill_flow_part4.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/zero_guesswork_skill_flow_part4.png?v=2)
 <figcaption>Figure 4: Two-phase Zero-Guesswork workflow in <code>.agents/skills/video-pii-redactor/SKILL.md</code> with automatic pre-steps and 1-click Default Mode. (Click image for full resolution.)</figcaption>
@@ -171,7 +171,7 @@ Instead of mocking OCR or audio responses, our test suite runs the **real** `Rap
 # Ran 63 tests in 23.966s — OK (0 skips, 0 repo warnings)
 ```
 
-*(As covered in [Part 5](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md), the expanded suite also covers ADK multi-agent orchestration, `_ManagedRapidOcrPool` VRAM eviction, and two-stage deferred bulk `LlmPiiGuard` execution.)*
+*(As covered in [Part 5](https://dev.to/gde/scaling-local-google-adk-multi-agent-video-pipelines-live-adk-web-streaming-gpu-vram-eviction--2ii7), the expanded suite also covers ADK multi-agent orchestration, `_ManagedRapidOcrPool` VRAM eviction, and two-stage deferred bulk `LlmPiiGuard` execution.)*
 
 Our test suite also includes `test_vlm_and_audio_use_adk_with_conv_reuse_and_scrubbed_traces`, confirming 12-turn conversation reuse across 14 frames (`2` conversations created/closed), real nested ADK `invoke_agent` / `generate_content` spans on Perfetto `tid=3`, and zero PNG (`iVBOR`), WAV (`UklGR`), `inline_data`, `image_bytes`, or `audio_bytes` leakage in either `.jsonl` or `.perfetto.json`.
 

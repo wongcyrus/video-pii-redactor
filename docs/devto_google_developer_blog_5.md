@@ -1,6 +1,6 @@
 ---
 title: "Scaling Local Google ADK Multi-Agent Video Pipelines: Live adk web Streaming, GPU VRAM Eviction & Killing Micro-Batch Stalls"
-published: false
+published: true
 description: "Turning a local Gemma 4 + RapidOCR redaction script into a live-streaming Google ADK multi-agent pipeline—and fixing a 98.4% WebGPU OOM crash and 33% GPU micro-batch stall."
 tags: google, adk, gemma, ai
 series: "Privacy-First Video PII Redaction"
@@ -12,7 +12,7 @@ This is **Part 5** of our **Privacy-First Video PII Redaction** series:
 - [Part 1: Privacy-First Video PII Redaction with Google Antigravity and Gemini](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3)
 - [Part 2: Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8)
 - [Part 3: Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao)
-- [Part 4: Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md)
+- [Part 4: Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](https://dev.to/gde/zero-egress-multimodal-video-pii-redaction-with-gemma-4-e2b-on-litert-lm-3gdh)
 - **Part 5 (this post):** Scaling Local Google ADK Multi-Agent Video Pipelines
 
 ## Table of Contents
