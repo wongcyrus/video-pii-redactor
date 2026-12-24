@@ -42,7 +42,14 @@ Before running redaction, verify and ensure every required dependency is install
 
 3. **OCR Engine (`rapidocr` default, or `tesseract` fallback)**:
    - `rapidocr>=3.0.0` (`PP-OCRv5`, unified Traditional/Simplified Chinese + English) and explicit `onnxruntime>=1.19.0` are included in `requirements.txt` and work out of the box on **CPU** across Windows, macOS, and Linux (x64 & ARM64). If `rapidocr` v3 is absent, the script automatically falls back to legacy `rapidocr-onnxruntime` (`PP-OCRv4`).
-   - On first run, `rapidocr` v3 performs a one-time download of the `PP-OCRv5` ONNX weights (~15 MB for `mobile`, ~165 MB for `server` — cached locally) so all subsequent runs stay 100% offline.
+   - **`Global.use_cls = False`** is set automatically for upright desktop screen captures (~15% faster, no unused `cls` orientation model downloaded or loaded).
+   - On first run, `rapidocr` v3 performs a one-time download of the `PP-OCRv5` ONNX weights (~20 MB for `mobile`, ~165 MB for `server` — cached locally) so all subsequent runs stay 100% offline.
+
+   | Option | Flags | Weights (ONNX) | Speed & Fit |
+   | :--- | :--- | :--- | :--- |
+   | **`PP-OCRv5 server`** | `--ocr-engine rapidocr --ocr-model server` *(default on CUDA GPU via `auto`)* | ~165 MB (`det 84 MB + rec 81 MB`) | Unified 繁/簡中 + EN, highest dense-UI/table accuracy (~420–560 ms/frame on RTX A5000 CUDA) |
+   | **`PP-OCRv5 mobile`** | `--ocr-engine rapidocr --ocr-model mobile` *(default on CPU-only desktops via `auto`)* | ~20 MB (`det 4.6 MB + rec 15.9 MB`) | Unified 繁/簡中 + EN, lightweight tier (~255–390 ms/frame on RTX A5000 CUDA; faster than legacy PP-OCRv4; fast on CPU/macOS/ARM64) |
+   | **`Tesseract OCR`** | `--ocr-engine tesseract` (`eng + chi_tra`, `2.0×` upscale) | System `tessdata` | CPU fallback when ONNX Runtime is unavailable |
    - **Optional NVIDIA GPU acceleration**: First check whether an NVIDIA GPU and CUDA Toolkit are installed (`nvidia-smi` and `nvcc --version`). Based on the detected CUDA version:
      - **CUDA 12.x** (e.g., `12.6`):
        ```powershell
@@ -83,33 +90,43 @@ Before running redaction, verify and ensure every required dependency is install
 
 > **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **emails**, **phone numbers**, and **personal usernames**. **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), generic URLs, UI labels, or code/terminal output.
 
-1. **Ask the User to Pick the Redaction Method** (unless they already specified flags or a method):
-   Use `ask_question` to let the user choose between:
-   - **Full-Frame Automated + Antigravity Review (Recommended)**: Process every frame with static-frame reuse and automatic checkpoint/resume (`python redact_video_pii.py "<input_video.mp4>"`), then follow Step 4 to read the video directly with `read_file`, refine `<name>_redaction_report.json` (removing any non-PII false positives and adding any missed names/student IDs), and re-render with `--segments-json` if needed.
-   - **Full-Frame Automated Only (`--no-sample`)**: Process every frame with static-frame reuse and automatic checkpoint/resume without manual review (`python redact_video_pii.py "<input_video.mp4>"`).
-   - **Fast Sampled (`--sample --sample-fps 2.0`, not recommended for strict privacy)**: Faster keyframe sampling, but carries risk of briefly exposing PII between sampled frames during fast UI transitions.
+1. **Ask the User to Pick Method, OCR Model & Settings** (unless they already specified flags or a method):
+   Use `ask_question` with **3 concise questions** before running redaction:
 
-   Also confirm any optional parameters the user wants:
+   - **Q1 — Redaction Method:**
+     - **Full-Frame Automated + Final Gemini Verification (Recommended)**: Process every frame with static-frame reuse and automatic checkpoint/resume (`python redact_video_pii.py "<input_video.mp4>"`), then follow Step 4 to read the video directly with `read_file`, refine `<name>_redaction_report.json` (removing any non-PII false positives and adding any missed names/student IDs), and re-render with `--segments-json` if needed.
+     - **Full-Frame Automated Only (`--no-sample`)**: Process every frame with static-frame reuse and automatic checkpoint/resume without manual review (`python redact_video_pii.py "<input_video.mp4>"`).
+     - **Fast Sampled (`--sample --sample-fps 2.0`, not recommended for strict privacy)**: Faster keyframe sampling, but carries risk of briefly exposing PII between sampled frames during fast UI transitions.
+
+   - **Q2 — OCR Engine & Model Tier:**
+     - **`Auto` (Recommended)**: `PP-OCRv5 server` (~165 MB) on CUDA GPU, `PP-OCRv5 mobile` (~20 MB) on CPU / ARM64 (`--ocr-engine rapidocr --ocr-model auto`).
+     - **`PP-OCRv5 mobile`**: ~20 MB ONNX, faster than legacy PP-OCRv4, unified EN + 繁/簡中 (`--ocr-model mobile`).
+     - **`PP-OCRv5 server`**: ~165 MB ONNX, maximum dense-UI / table accuracy (`--ocr-model server`).
+     - **`Tesseract`**: CPU `eng + chi_tra` fallback (`--ocr-engine tesseract`, `2.0×` upscale).
+
+   - **Q3 — Optional Settings (multi-select):**
+     - `--llm-guard`: In-process Gemma 4 E2B via Google ADK + LiteRT-LM (~2.6 GB one-time import, Python 3.11–3.12, auto GPU/CPU, additive `LLM_PII` recall; never removes detections; optional `--llm-guard-model` and `--llm-guard-prompt`).
+     - `--no-person`: Disable English spaCy `PERSON` NER to cut UI/prose false positives.
+     - `--cq 26`: Smaller output video under the 100 MB Gemini `read_file` limit (default `20`).
+     - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
+     - `--custom-terms`: Comma-separated PII blocklist or path to a `.txt` file (names/usernames only — never module or institution names).
+     - `--preview-frames`: Save annotated debug PNGs to `./debug_redactions/`.
+
+   Additional CLI flags (keep defaults unless the user asks to change them):
    - `input_video`: Path to the target `.mp4` file.
-   - `--ocr-engine`: `rapidocr` (default, `PP-OCRv5` with legacy `rapidocr-onnxruntime` fallback; best for dense UI tables) or `tesseract`.
-   - `--ocr-model`: RapidOCR `PP-OCRv5` model tier: `auto` (default: `server` on CUDA GPU, `mobile` on CPU / ARM64), `mobile`, or `server`.
    - `--gpu / --no-gpu`: Auto-uses NVIDIA CUDA + NVENC when available (default `--gpu`), with automatic CPU fallback if no GPU is present.
    - `--no-sample / --sample`: Processes every frame with static-frame reuse by default (`--no-sample`); pass `--sample --sample-fps 4.0` for faster keyframe sampling.
+   - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
    - `--workers`: Parallel OCR workers (`0` = auto-tune, default).
    - `--resume / --no-resume`: Automatically resumes from `<name>_redaction_checkpoint.jsonl` if interrupted (default `--resume`).
-   - `--custom-terms`: Comma-separated blocklist or path to a `.txt` file for specific PII terms (e.g., `"Wong Chun Yin, Cyrus,cywong"`). Do not include non-PII terms like institution or module names.
-   - `--no-person`: Disable English NER `PERSON` detection to reduce false positives on UI labels.
-   - `--llm-guard`: Optional second-pass check of OCR text with Gemma 4 E2B running in-process on LiteRT-LM through Google ADK (see Pre-Flight Check 4). It only adds `LLM_PII` boxes and never removes a detection. `--llm-guard-model` accepts an imported model ID or a `.litertlm` path. GPU or CPU is selected automatically.
    - `--llm-guard-prompt`: Path to a UTF-8 text file with a custom PII policy for the guard. Offer this when the recording is not a student portal or the user names extra categories (addresses, grades, patient numbers). Copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists so they still follow the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol). The prompt can only add `LLM_PII` boxes; it cannot switch off regex/Presidio detections.
-   - `--cq`: Encoder quality (default `20`); use `--cq 26` when the output must stay under the 100 MB `read_file` limit.
-   - `--preview-frames`: Add when the user wants to inspect `./debug_redactions/` PNGs before/after encoding.
 
 2. **Run Redaction**:
    Execute the CLI from the workspace root (prefer `.venv\Scripts\python.exe` if `.venv` exists):
    ```powershell
    python redact_video_pii.py "<input_video.mp4>"
    ```
-   Append `--sample --sample-fps 4.0`, `--no-gpu`, `--custom-terms`, `--no-person`, `--llm-guard`, `--cq 26`, `--preview-frames`, or `--output` as needed.
+   Append `--ocr-model mobile|server`, `--ocr-engine tesseract`, `--sample --sample-fps 4.0`, `--no-gpu`, `--custom-terms`, `--no-person`, `--llm-guard`, `--cq 26`, `--trace`, `--preview-frames`, or `--output` as needed.
 
 3. **Verify Outputs**:
    - Confirm `<name>_redacted.mp4` was created and is non-empty.
