@@ -127,6 +127,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      - `--cq 26`: Smaller output video under the 100 MB Gemini `read_file` limit (default `20`).
      - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
      - `--custom-terms`: Comma-separated PII blocklist or path to a `.txt` file (names/usernames only — never module or institution names).
+     - `--static-mode`: Static-frame strategy when `--no-sample` is active: `tile` (default — `960×540` BGR max-channel `8×6` tile-grid diff + Dirty-ROI partial OCR + retroactive static-run backfill + 1-frame motion gap bridging), `legacy` (`320×180` gray), or `off` (OCR every frame, zero static skipping).
      - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
      - `--redact-faces`: Optional — detect and redact human faces using OpenCV Haar cascade (OFF by default).
      - `--no-redact-qr`: Disable OpenCV QR code redaction (QR redaction is **ON by default**).

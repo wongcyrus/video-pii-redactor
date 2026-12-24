@@ -466,17 +466,26 @@ def _extract_ocr_lines_timed(
 
 
 # Bump when recognizers or detection logic change so stale checkpoints are not resumed.
-DETECTOR_VERSION = 5
+DETECTOR_VERSION = 6
 
 _LOOPBACK_IPS: frozenset[str] = frozenset({"127.0.0.1", "0.0.0.0", "::1"})
 
-# Static-frame reuse: a frame is "unchanged" only if the global mean difference is tiny
-# AND no text-shaped region changed. Newly shown or typed text (e.g. an email) barely
-# moves the global mean, so the mean alone would keep reusing stale detections.
+# Legacy static-frame reuse (320x180 grayscale): a frame is "unchanged" only if the
+# global mean difference is tiny AND no text-shaped region changed.
 STATIC_MEAN_DIFF = 0.25
 STATIC_LOCAL_PIXEL_DIFF = 16
 STATIC_TEXT_MIN_WIDTH = 4
 STATIC_MAX_CHANGED_PIXELS = 60
+
+# Tile-grid static-frame diff & Dirty-ROI partial OCR (960x540 BGR max-channel 8x6 grid).
+TILE_DIFF_W = 960
+TILE_DIFF_H = 540
+TILE_GRID_COLS = 8
+TILE_GRID_ROWS = 6
+TILE_PIXEL_DIFF_THRESHOLD = 18
+TILE_MIN_CHANGED_PIXELS = 6
+TILE_FULL_FRAME_RATIO = 0.35
+TILE_ROI_MARGIN_PX = 64
 
 
 # High-risk entity types that preserve the full OCR token/line box instead of
@@ -499,6 +508,233 @@ def _is_static_frame(prev_gray: np.ndarray, curr_gray: np.ndarray) -> bool:
         if comp_w >= STATIC_TEXT_MIN_WIDTH and comp_w > comp_h:
             return False
     return True
+
+
+def _prepare_tile_frame(frame_bgr: np.ndarray) -> np.ndarray:
+    """Resize BGR frame to at most 960x540 keeping 3 channels so colored text stays detectable."""
+    h, w = frame_bgr.shape[:2]
+    target_w = min(w, TILE_DIFF_W)
+    target_h = min(h, TILE_DIFF_H)
+    if w == target_w and h == target_h:
+        return frame_bgr.copy()
+    return cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
+
+def _detect_dirty_tiles(
+    prev_bgr: np.ndarray,
+    curr_bgr: np.ndarray,
+    full_w: int,
+    full_h: int,
+) -> tuple[int, Optional[tuple[int, int, int, int]]]:
+    """
+    Compare two prepared BGR frames on an 8x6 tile grid using max-channel pixel diffs.
+    Returns (dirty_tile_count, roi_box) where roi_box is:
+      - None when 0 tiles are dirty (genuinely static),
+      - (0, 0, full_w, full_h) when dirty ratio exceeds TILE_FULL_FRAME_RATIO, or
+      - padded (rx1, ry1, rx2, ry2) union of dirty tiles in full-frame coordinates.
+    """
+    diff = cv2.absdiff(prev_bgr, curr_bgr)
+    max_diff = np.max(diff, axis=2)
+    changed = max_diff >= TILE_PIXEL_DIFF_THRESHOLD
+    sh, sw = changed.shape[:2]
+    if sh <= 0 or sw <= 0 or full_w <= 0 or full_h <= 0:
+        return 0, None
+
+    row_edges = np.linspace(0, sh, TILE_GRID_ROWS + 1, dtype=int)
+    col_edges = np.linspace(0, sw, TILE_GRID_COLS + 1, dtype=int)
+    dirty_rows: list[int] = []
+    dirty_cols: list[int] = []
+    dirty_count = 0
+    for r in range(TILE_GRID_ROWS):
+        y1, y2 = int(row_edges[r]), int(row_edges[r + 1])
+        for c in range(TILE_GRID_COLS):
+            x1, x2 = int(col_edges[c]), int(col_edges[c + 1])
+            if y2 <= y1 or x2 <= x1:
+                continue
+            if int(np.count_nonzero(changed[y1:y2, x1:x2])) >= TILE_MIN_CHANGED_PIXELS:
+                dirty_count += 1
+                dirty_rows.append(r)
+                dirty_cols.append(c)
+
+    if dirty_count == 0:
+        return 0, None
+    total_tiles = TILE_GRID_COLS * TILE_GRID_ROWS
+    if (dirty_count / total_tiles) > TILE_FULL_FRAME_RATIO:
+        return dirty_count, (0, 0, full_w, full_h)
+
+    scale_x = full_w / float(sw)
+    scale_y = full_h / float(sh)
+    ux1 = int(col_edges[min(dirty_cols)]) * scale_x
+    ux2 = int(col_edges[max(dirty_cols) + 1]) * scale_x
+    uy1 = int(row_edges[min(dirty_rows)]) * scale_y
+    uy2 = int(row_edges[max(dirty_rows) + 1]) * scale_y
+
+    rx1 = max(0, int(np.floor(ux1)) - TILE_ROI_MARGIN_PX)
+    ry1 = max(0, int(np.floor(uy1)) - TILE_ROI_MARGIN_PX)
+    rx2 = min(full_w, int(np.ceil(ux2)) + TILE_ROI_MARGIN_PX)
+    ry2 = min(full_h, int(np.ceil(uy2)) + TILE_ROI_MARGIN_PX)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return 0, None
+    return dirty_count, (rx1, ry1, rx2, ry2)
+
+
+def _should_drop_in_roi(det: FrameDetection, roi_box: tuple[int, int, int, int]) -> bool:
+    """Return True when a prior detection overlaps a refreshed Dirty-ROI substantially."""
+    rx1, ry1, rx2, ry2 = roi_box
+    cx = det.x + det.w / 2.0
+    cy = det.y + det.h / 2.0
+    if rx1 <= cx <= rx2 and ry1 <= cy <= ry2:
+        return True
+    ix1 = max(det.x, rx1)
+    iy1 = max(det.y, ry1)
+    ix2 = min(det.x + det.w, rx2)
+    iy2 = min(det.y + det.h, ry2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return False
+    inter_area = (ix2 - ix1) * (iy2 - iy1)
+    det_area = max(det.w * det.h, 1)
+    return (inter_area / det_area) >= 0.25
+
+
+def _backfill_static_run_discoveries(
+    frame_map: dict[int, tuple[float, list[FrameDetection]]],
+    refresh_runs: list[tuple[int, int, list[int]]],
+) -> int:
+    """
+    For each force-refresh event (anchor_frame_idx, refresh_frame_idx, skipped_indices),
+    find non-URL detections discovered on refresh_frame_idx that do not spatially match
+    any detection on anchor_frame_idx, and backfill them into all skipped static frames.
+    """
+    backfilled_total = 0
+    for anchor_idx, refresh_idx, skipped_indices in refresh_runs:
+        if not skipped_indices:
+            continue
+        anchor_entry = frame_map.get(anchor_idx)
+        refresh_entry = frame_map.get(refresh_idx)
+        if anchor_entry is None or refresh_entry is None:
+            continue
+        anchor_dets = anchor_entry[1]
+        refresh_dets = refresh_entry[1]
+        new_dets = [
+            d_new
+            for d_new in refresh_dets
+            if d_new.entity_type != "URL"
+            and not any(
+                _boxes_match(
+                    (d_new.x, d_new.y, d_new.w, d_new.h),
+                    (da.x, da.y, da.w, da.h),
+                )
+                for da in anchor_dets
+            )
+        ]
+        if not new_dets:
+            continue
+        for skipped_idx in skipped_indices:
+            skipped_entry = frame_map.get(skipped_idx)
+            if skipped_entry is None:
+                continue
+            s_dets = skipped_entry[1]
+            for d_new in new_dets:
+                if not any(
+                    _boxes_match(
+                        (d_new.x, d_new.y, d_new.w, d_new.h),
+                        (ds.x, ds.y, ds.w, ds.h),
+                    )
+                    for ds in s_dets
+                ):
+                    s_dets.append(
+                        FrameDetection(
+                            x=d_new.x,
+                            y=d_new.y,
+                            w=d_new.w,
+                            h=d_new.h,
+                            entity_type=d_new.entity_type,
+                            score=d_new.score,
+                        )
+                    )
+                    backfilled_total += 1
+    return backfilled_total
+
+
+def _bridge_single_frame_gaps(
+    ordered_frames: list[tuple[int, float, list[FrameDetection]]],
+    width: int,
+    height: int,
+) -> int:
+    """
+    Bridge 1-frame misses for moving non-URL detections when adjacent frames (f-1, f+1)
+    both contain a matching entity with compatible size and displacement.
+    """
+    if width <= 0 or height <= 0 or len(ordered_frames) < 3:
+        return 0
+    bridged = 0
+    for i in range(1, len(ordered_frames) - 1):
+        f_prev, _, dets_prev = ordered_frames[i - 1]
+        f_mid, _, dets_mid = ordered_frames[i]
+        f_next, _, dets_next = ordered_frames[i + 1]
+        if f_mid != f_prev + 1 or f_next != f_mid + 1:
+            continue
+        added: list[FrameDetection] = []
+        for d1 in dets_prev:
+            if d1.entity_type == "URL":
+                continue
+            c1x = d1.x + d1.w / 2.0
+            c1y = d1.y + d1.h / 2.0
+            for d2 in dets_next:
+                if d2.entity_type != d1.entity_type:
+                    continue
+                max_w = max(d1.w, d2.w)
+                max_h = max(d1.h, d2.h)
+                if max_w <= 0 or max_h <= 0:
+                    continue
+                if (min(d1.w, d2.w) / max_w) < 0.55 or (min(d1.h, d2.h) / max_h) < 0.55:
+                    continue
+                c2x = d2.x + d2.w / 2.0
+                c2y = d2.y + d2.h / 2.0
+                if abs(c1x - c2x) > max(160.0, 1.5 * max_w):
+                    continue
+                if abs(c1y - c2y) > max(160.0, 4.0 * max_h):
+                    continue
+
+                mx = max(0, min(width - 1, int(round((d1.x + d2.x) / 2.0))))
+                my = max(0, min(height - 1, int(round((d1.y + d2.y) / 2.0))))
+                mw = min(max_w, max(1, width - mx))
+                mh = min(max_h, max(1, height - my))
+                mid_box = (mx, my, mw, mh)
+                mcx = mx + mw / 2.0
+                mcy = my + mh / 2.0
+
+                already_covered = False
+                for dm in (*dets_mid, *added):
+                    dm_box = (dm.x, dm.y, dm.w, dm.h)
+                    if _bbox_iou(dm_box, mid_box) >= 0.2:
+                        already_covered = True
+                        break
+                    if dm.x <= mcx <= dm.x + dm.w and dm.y <= mcy <= dm.y + dm.h:
+                        already_covered = True
+                        break
+                if not already_covered:
+                    added.append(
+                        FrameDetection(
+                            x=mx,
+                            y=my,
+                            w=mw,
+                            h=mh,
+                            entity_type=d1.entity_type,
+                            score=min(d1.score, d2.score),
+                        )
+                    )
+                    bridged += 1
+                    break
+        if added:
+            dets_mid.extend(added)
+    return bridged
+
+
+class StaticMode(str, Enum):
+    TILE = "tile"
+    LEGACY = "legacy"
+    OFF = "off"
 
 
 class RedactionMode(str, Enum):
@@ -2781,6 +3017,7 @@ def process_video_frames_parallel(
     llm_guard: Optional[LlmPiiGuard] = None,
     tracer: Optional[object] = None,
     static_refresh_frames: int = 120,
+    static_mode: StaticMode = StaticMode.TILE,
     ocr_model: OcrModel | str = OcrModel.AUTO,
     redact_qr: bool = True,
     redact_faces: bool = False,
@@ -2827,9 +3064,13 @@ def process_video_frames_parallel(
 
     max_in_flight = max(target_concurrency, 1)
     active_tracer = tracer if tracer is not None else _NOOP_TRACER
-    in_flight: dict[Future[tuple[list[tuple[str, list[OcrToken]]], int, int]], tuple[int, float, Optional[np.ndarray]]] = {}
+    in_flight: dict[
+        Future[tuple[list[tuple[str, list[OcrToken]]], int, int]],
+        tuple[int, float, Optional[np.ndarray], Optional[np.ndarray], Optional[tuple[int, int, int, int]]],
+    ] = {}
     ocr_frames_processed = 0
-    per_frame_results: list[tuple[int, float, list[FrameDetection]]] = []
+    roi_ocr_frames = 0
+    raw_frame_results: list[tuple[int, float, Optional[tuple[int, int, int, int]], list[FrameDetection]]] = []
     entity_counts: dict[str, int] = {}
 
     # Auto-tuner state (hill-climbing on frames/sec throughput)
@@ -2841,11 +3082,15 @@ def process_video_frames_parallel(
 
     # Static-frame reuse for no_sample mode (skips redundant OCR on unchanged frames)
     last_ocr_gray: Optional[np.ndarray] = None
+    last_ocr_tile_bgr: Optional[np.ndarray] = None
     last_ocr_frame_idx: Optional[int] = None
     consecutive_static = 0
     reused_from: list[tuple[int, float, int]] = []
+    active_run_anchor: Optional[int] = None
+    active_run_skipped: list[int] = []
+    refresh_runs: list[tuple[int, int, list[int]]] = []
 
-    cached_results: dict[int, tuple[float, list[FrameDetection]]] = {}
+    cached_results: dict[int, tuple[float, Optional[tuple[int, int, int, int]], list[FrameDetection]]] = {}
     config_sig = {
         "input_file": str(video_path.resolve()),
         "no_sample": no_sample,
@@ -2862,6 +3107,7 @@ def process_video_frames_parallel(
         "entities": entities,
         "detector_version": DETECTOR_VERSION,
         "static_refresh_frames": static_refresh_frames,
+        "static_mode": static_mode.value,
         "redact_qr": redact_qr,
         "redact_faces": redact_faces,
         "llm_guard": (
@@ -2886,7 +3132,17 @@ def process_video_frames_parallel(
                                 try:
                                     rec = json.loads(raw_line)
                                     dets = [FrameDetection(**d) for d in rec["detections"]]
-                                    cached_results[int(rec["frame_idx"])] = (float(rec["ts"]), dets)
+                                    raw_roi = rec.get("roi_box")
+                                    roi_box_val = (
+                                        (int(raw_roi[0]), int(raw_roi[1]), int(raw_roi[2]), int(raw_roi[3]))
+                                        if isinstance(raw_roi, list) and len(raw_roi) == 4
+                                        else None
+                                    )
+                                    cached_results[int(rec["frame_idx"])] = (
+                                        float(rec["ts"]),
+                                        roi_box_val,
+                                        dets,
+                                    )
                                 except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                                     # Ignore partially written trailing line from an abrupt stop
                                     continue
@@ -2908,11 +3164,33 @@ def process_video_frames_parallel(
             ckpt_file.flush()
 
     def _drain_completed(done_futures: Iterable[Future[tuple[list[tuple[str, list[OcrToken]]], int, int]]]) -> None:
-        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight, ocr_frames_processed
+        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight, ocr_frames_processed, roi_ocr_frames
         for fut in done_futures:
-            f_idx, ts, preview_img = in_flight.pop(fut)
+            f_idx, ts, detect_img, preview_img, roi_box = in_flight.pop(fut)
             ocr_lines, ocr_start_ns, ocr_end_ns = fut.result()
             ocr_frames_processed += 1
+            is_roi = roi_box is not None
+            if is_roi:
+                roi_ocr_frames += 1
+                rx1, ry1, _, _ = roi_box
+                ocr_lines = [
+                    (
+                        line_text,
+                        [
+                            OcrToken(
+                                text=tok.text,
+                                x=tok.x + rx1,
+                                y=tok.y + ry1,
+                                w=tok.w,
+                                h=tok.h,
+                                char_start=tok.char_start,
+                                char_end=tok.char_end,
+                            )
+                            for tok in toks
+                        ],
+                    )
+                    for line_text, toks in ocr_lines
+                ]
             ocr_ms = round((ocr_end_ns - ocr_start_ns) / 1_000_000.0, 3)
             token_count = sum(len(toks) for _, toks in ocr_lines)
             frame_metrics: dict[str, object] = {}
@@ -2922,6 +3200,7 @@ def process_video_frames_parallel(
                 frame_span.set_attribute("ocr_lines", len(ocr_lines))
                 frame_span.set_attribute("token_count", token_count)
                 frame_span.set_attribute("ocr_ms", ocr_ms)
+                frame_span.set_attribute("ocr_roi", is_roi)
                 infer_span = active_tracer.start_span("ocr.infer", start_time=ocr_start_ns)
                 infer_span.set_attribute("frame_idx", f_idx)
                 infer_span.set_attribute("ocr_engine", ocr_engine.value)
@@ -2942,10 +3221,30 @@ def process_video_frames_parallel(
                     frame_idx=f_idx,
                     frame_metrics=frame_metrics,
                 )
-                if redact_qr and preview_img is not None:
-                    detections.extend(detect_qr_codes_in_frame(preview_img, padding_px=padding_px))
-                if redact_faces and preview_img is not None:
-                    detections.extend(detect_faces_in_frame(preview_img, padding_px=padding_px))
+                extra_dets: list[FrameDetection] = []
+                if redact_qr and detect_img is not None:
+                    extra_dets.extend(detect_qr_codes_in_frame(detect_img, padding_px=padding_px))
+                if redact_faces and detect_img is not None:
+                    extra_dets.extend(detect_faces_in_frame(detect_img, padding_px=padding_px))
+                if roi_box is not None and extra_dets:
+                    rx1, ry1, _, _ = roi_box
+                    for ed in extra_dets:
+                        ox = max(0, min(width - 1, ed.x + rx1))
+                        oy = max(0, min(height - 1, ed.y + ry1))
+                        ow = min(ed.w, max(1, width - ox))
+                        oh = min(ed.h, max(1, height - oy))
+                        detections.append(
+                            FrameDetection(
+                                x=ox,
+                                y=oy,
+                                w=ow,
+                                h=oh,
+                                entity_type=ed.entity_type,
+                                score=ed.score,
+                            )
+                        )
+                else:
+                    detections.extend(extra_dets)
                 for mk, mv in frame_metrics.items():
                     frame_span.set_attribute(mk, mv)
                 frame_span.set_attribute("detections", len(detections))
@@ -2957,7 +3256,7 @@ def process_video_frames_parallel(
                     timestamp=ts,
                     preview_dir=preview_dir,
                 )
-            per_frame_results.append((f_idx, ts, detections))
+            raw_frame_results.append((f_idx, ts, roi_box, detections))
             tune_window_done += 1
             if ckpt_file is not None:
                 ckpt_file.write(
@@ -2965,6 +3264,7 @@ def process_video_frames_parallel(
                         {
                             "frame_idx": f_idx,
                             "ts": ts,
+                            "roi_box": list(roi_box) if roi_box is not None else None,
                             "detections": [d.__dict__ for d in detections],
                         }
                     )
@@ -3001,6 +3301,7 @@ def process_video_frames_parallel(
         frames_span.set_attribute("height", height)
         frames_span.set_attribute("fps", round(fps, 4))
         frames_span.set_attribute("static_refresh_frames", static_refresh_frames)
+        frames_span.set_attribute("static_mode", static_mode.value)
         with (
             ThreadPoolExecutor(max_workers=pool_max) as executor,
             Progress(
@@ -3021,28 +3322,83 @@ def process_video_frames_parallel(
                     break
 
                 timestamp = frame_idx / fps
+                submit_roi_box: Optional[tuple[int, int, int, int]] = None
                 if no_sample:
-                    small_gray = cv2.cvtColor(
-                        cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
-                        cv2.COLOR_BGR2GRAY,
-                    )
-                    is_static = (
-                        last_ocr_gray is not None
-                        and last_ocr_frame_idx is not None
-                        and _is_static_frame(last_ocr_gray, small_gray)
-                    )
-                    force_refresh = (
-                        static_refresh_frames > 0 and consecutive_static >= static_refresh_frames
-                    )
-                    if is_static and not force_refresh:
-                        should_sample = False
-                        consecutive_static += 1
-                        reused_from.append((frame_idx, timestamp, last_ocr_frame_idx))
-                    else:
+                    if static_mode == StaticMode.OFF:
                         should_sample = True
                         consecutive_static = 0
-                        last_ocr_gray = small_gray
                         last_ocr_frame_idx = frame_idx
+                    elif static_mode == StaticMode.LEGACY:
+                        small_gray = cv2.cvtColor(
+                            cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                            cv2.COLOR_BGR2GRAY,
+                        )
+                        is_static = (
+                            last_ocr_gray is not None
+                            and last_ocr_frame_idx is not None
+                            and _is_static_frame(last_ocr_gray, small_gray)
+                        )
+                        force_refresh = (
+                            static_refresh_frames > 0
+                            and consecutive_static >= static_refresh_frames
+                        )
+                        if is_static and not force_refresh:
+                            should_sample = False
+                            consecutive_static += 1
+                            reused_from.append((frame_idx, timestamp, last_ocr_frame_idx))
+                            active_run_skipped.append(frame_idx)
+                        else:
+                            should_sample = True
+                            if force_refresh and active_run_anchor is not None and active_run_skipped:
+                                refresh_runs.append(
+                                    (active_run_anchor, frame_idx, list(active_run_skipped))
+                                )
+                            active_run_anchor = frame_idx
+                            active_run_skipped = []
+                            consecutive_static = 0
+                            last_ocr_gray = small_gray
+                            last_ocr_frame_idx = frame_idx
+                    else:
+                        curr_tile_bgr = _prepare_tile_frame(frame)
+                        force_refresh = (
+                            static_refresh_frames > 0
+                            and consecutive_static >= static_refresh_frames
+                        )
+                        if last_ocr_tile_bgr is None or last_ocr_frame_idx is None or force_refresh:
+                            should_sample = True
+                            submit_roi_box = None
+                            if force_refresh and active_run_anchor is not None and active_run_skipped:
+                                refresh_runs.append(
+                                    (active_run_anchor, frame_idx, list(active_run_skipped))
+                                )
+                            active_run_anchor = frame_idx
+                            active_run_skipped = []
+                            consecutive_static = 0
+                            last_ocr_tile_bgr = curr_tile_bgr
+                            last_ocr_frame_idx = frame_idx
+                        else:
+                            dirty_count, roi_box = _detect_dirty_tiles(
+                                last_ocr_tile_bgr, curr_tile_bgr, width, height
+                            )
+                            if dirty_count == 0 or roi_box is None:
+                                should_sample = False
+                                consecutive_static += 1
+                                reused_from.append((frame_idx, timestamp, last_ocr_frame_idx))
+                                active_run_skipped.append(frame_idx)
+                            elif roi_box == (0, 0, width, height):
+                                should_sample = True
+                                submit_roi_box = None
+                                active_run_anchor = frame_idx
+                                active_run_skipped = []
+                                consecutive_static = 0
+                                last_ocr_tile_bgr = curr_tile_bgr
+                                last_ocr_frame_idx = frame_idx
+                            else:
+                                should_sample = True
+                                submit_roi_box = roi_box
+                                consecutive_static += 1
+                                last_ocr_tile_bgr = curr_tile_bgr
+                                last_ocr_frame_idx = frame_idx
                 else:
                     small_gray = cv2.cvtColor(
                         cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
@@ -3071,13 +3427,17 @@ def process_video_frames_parallel(
 
                 if should_sample:
                     if frame_idx in cached_results:
-                        cached_ts, cached_dets = cached_results[frame_idx]
-                        per_frame_results.append((frame_idx, cached_ts, cached_dets))
+                        cached_ts, cached_roi, cached_dets = cached_results[frame_idx]
+                        raw_frame_results.append((frame_idx, cached_ts, cached_roi, cached_dets))
                     else:
-                        frame_copy = frame.copy()
+                        if submit_roi_box is not None:
+                            rx1, ry1, rx2, ry2 = submit_roi_box
+                            ocr_input = frame[ry1:ry2, rx1:rx2].copy()
+                        else:
+                            ocr_input = frame.copy()
                         fut = executor.submit(
                             _extract_ocr_lines_timed,
-                            frame_copy,
+                            ocr_input,
                             ocr_lang,
                             30,
                             ocr_scale,
@@ -3085,10 +3445,14 @@ def process_video_frames_parallel(
                             use_cuda,
                             _resolve_ocr_model(ocr_model, use_cuda=use_cuda),
                         )
+                        detect_img = ocr_input if (redact_qr or redact_faces) else None
+                        preview_img = frame.copy() if preview_frames else None
                         in_flight[fut] = (
                             frame_idx,
                             timestamp,
-                            frame_copy if (preview_frames or redact_qr or redact_faces) else None,
+                            detect_img,
+                            preview_img,
+                            submit_roi_box,
                         )
                         if len(in_flight) >= max_in_flight:
                             done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
@@ -3115,22 +3479,66 @@ def process_video_frames_parallel(
         frames_span.set_attribute("total_frames", frame_idx)
         frames_span.set_attribute("static_reused", len(reused_from))
         frames_span.set_attribute("ocr_frames", ocr_frames_processed)
+        frames_span.set_attribute("roi_ocr_frames", roi_ocr_frames)
 
     if ckpt_file is not None:
         ckpt_file.close()
 
     cap.release()
 
+    # Deterministic chronological assembly combining full frames, Dirty-ROI updates,
+    # and static-reused frames regardless of worker completion order.
+    reused_map = {f_idx: (ts, src_idx) for f_idx, ts, src_idx in reused_from}
+    raw_by_frame = {f_idx: (ts, roi_box, dets) for f_idx, ts, roi_box, dets in raw_frame_results}
+    all_indices = sorted(set(raw_by_frame.keys()) | set(reused_map.keys()))
+
+    frame_map: dict[int, tuple[float, list[FrameDetection]]] = {}
+    current_dets: list[FrameDetection] = []
+    for f_idx in all_indices:
+        if f_idx in raw_by_frame:
+            ts, roi_box, dets = raw_by_frame[f_idx]
+            if roi_box is None:
+                assembled = list(dets)
+            else:
+                kept = [d for d in current_dets if not _should_drop_in_roi(d, roi_box)]
+                kept.extend(dets)
+                assembled = kept
+            current_dets = assembled
+            frame_map[f_idx] = (ts, list(assembled))
+        else:
+            ts, src_idx = reused_map[f_idx]
+            src_dets = frame_map[src_idx][1] if src_idx in frame_map else current_dets
+            copied = list(src_dets)
+            current_dets = copied
+            frame_map[f_idx] = (ts, copied)
+
+    if refresh_runs:
+        backfilled = _backfill_static_run_discoveries(frame_map, refresh_runs)
+        if backfilled:
+            console.print(
+                f"Static-run backfill: propagated [cyan]{backfilled}[/cyan] late-discovered detection(s)."
+            )
+
     if reused_from:
-        dets_by_frame = {f_idx: dets for f_idx, _, dets in per_frame_results}
-        for f_idx, ts, src_idx in reused_from:
-            per_frame_results.append((f_idx, ts, dets_by_frame.get(src_idx, [])))
         console.print(
             f"Static-frame reuse: skipped redundant OCR on [cyan]{len(reused_from)}[/cyan] unchanged frame(s)."
         )
+    if roi_ocr_frames:
+        console.print(
+            f"Dirty-ROI OCR: processed [cyan]{roi_ocr_frames}[/cyan] partial-region frame(s)."
+        )
 
     actual_duration = max(duration_sec, frame_idx / fps)
-    per_frame_results.sort(key=lambda item: item[0])
+    per_frame_results: list[tuple[int, float, list[FrameDetection]]] = [
+        (f_idx, frame_map[f_idx][0], frame_map[f_idx][1]) for f_idx in all_indices
+    ]
+
+    if no_sample and len(per_frame_results) >= 3:
+        bridged = _bridge_single_frame_gaps(per_frame_results, width, height)
+        if bridged:
+            console.print(
+                f"Motion gap bridge: interpolated [cyan]{bridged}[/cyan] single-frame detection gap(s)."
+            )
 
     raw_segments: list[RedactionSegment] = []
     n_processed = len(per_frame_results)
@@ -5002,6 +5410,12 @@ def main(
         max=3600,
         help="Force a fresh full-frame OCR after this many consecutive static-reused frames (0 = disable).",
     ),
+    static_mode: StaticMode = typer.Option(
+        StaticMode.TILE,
+        "--static-mode",
+        case_sensitive=False,
+        help="Static-frame strategy when --no-sample is active: tile (960x540 BGR 8x6 tile diff + Dirty-ROI partial OCR, default), legacy (320x180 gray), or off (OCR every frame).",
+    ),
     workers: int = typer.Option(
         0,
         "--workers",
@@ -5424,6 +5838,7 @@ def main(
                         llm_guard=guard,
                         tracer=tracer,
                         static_refresh_frames=static_refresh_frames,
+                        static_mode=static_mode,
                         ocr_model=ocr_model,
                         redact_qr=redact_qr,
                         redact_faces=redact_faces,

@@ -26,7 +26,7 @@ Built for educators, engineers, and developer advocates working with bilingual (
 
 Raw unredacted video pixels stay on your local machine from decode through FFmpeg encode. **Google Antigravity** orchestrates the local CLI via `SKILL.md`, and **Gemini** inspects only the privacy-safe `AuditReport` JSON (zero raw PII text) and the redacted `.mp4` via `read_file` to catch false positives or missed boxes before fast `--segments-json` re-rendering.
 
-To handle high-framerate screen recordings efficiently, full-frame mode compares consecutive downscaled (`320×180`) grayscale frames and reuses detections whenever the mean absolute pixel difference is below `0.25` **and** no text-shaped region changed (so a newly shown or typed email in an otherwise still frame is re-scanned, while mouse-cursor movement is still skipped).
+To handle high-framerate screen recordings efficiently without missing small edits, full-frame mode defaults to **`--static-mode tile`**: it compares consecutive `960×540` BGR frames across an `8×6` tile grid (max-channel absdiff so colored text never loses contrast), skips unchanged frames, runs **Dirty-ROI partial OCR** when only a small region changed (`<= 35%` of tiles), applies **retroactive static-run backfill** on periodic `--static-refresh-frames` checks, and bridges **1-frame motion/flicker gaps** between matching boxes. Use `--static-mode legacy` for the older `320×180` grayscale check or `--static-mode off` to OCR every frame.
 
 ![Static-Frame Reuse Flow](docs/assets/static_frame_reuse_flow.png)
 
@@ -169,6 +169,7 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--no-sample` / `--sample` | `--no-sample` | Process every frame by default (with static-frame reuse skipping unchanged frames). Pass `--sample` for faster keyframe sampling. |
 | `--sample-fps` | `2.0` | Baseline OCR sampling rate in FPS when `--sample` is enabled (`0.1`–`30.0`). |
 | `--scene-threshold` | `12.0` | Mean pixel-diff threshold (`1.0`–`100.0`, 0–255 scale) to trigger immediate scene-change OCR when `--sample` is enabled. |
+| `--static-mode` | `tile` | Static-frame strategy when `--no-sample` is active: `tile` (`960×540` BGR max-channel `8×6` tile-grid diff + Dirty-ROI partial OCR + retroactive static-run backfill + 1-frame motion gap bridging), `legacy` (`320×180` gray), or `off` (OCR every frame, zero skipping). |
 | `--static-refresh-frames` | `120` | Force a fresh full-frame OCR after this many consecutive static-reused frames (`0`–`3600`; `0` disables periodic refresh). |
 | `--ocr-engine` | `rapidocr` | OCR backend: `rapidocr` (`PP-OCRv5` ONNX via `rapidocr>=3.0.0`, with automatic fallback to legacy `rapidocr-onnxruntime`) or `tesseract`. |
 | `--ocr-model` | `auto` | RapidOCR `PP-OCRv5` model tier: `auto` (`server` on CUDA GPU, `mobile` on CPU / ARM64), `mobile`, or `server`. |
@@ -375,3 +376,4 @@ Run the recognizer, hardening, and zero-mock end-to-end sample-image test suite 
 - `tests/test_recognizers_and_hardening.py` — Unit & regression tests for regex boundaries, explicit `global_regex_flags`, HKID Mod-11 validation, `SECRET_KEY`, loopback IP filtering, static-frame refresh, tracing scrubber, `--benchmark`, and `--vlm-verify`.
 - `tests/test_sample_image_redaction.py` — Real end-to-end test (actual `RapidOCR` `v5-mobile` + Presidio + `cv2.QRCodeDetector` + Haar cascade + FFmpeg render, zero mocks) over a synthetic `1600×1100` dashboard containing all 16 always-on PII categories, 6 negative controls, a pure-Python ISO Version-1 QR code, and the synthetic fictional portrait fixture at `tests/fixtures/sample_face.png`.
 - `tests/test_sample_audio_redaction.py` — Unit tests for RMS VAD chunking and FFmpeg mute/bleep filtergraphs, plus a real end-to-end synthetic-audio test (Windows `System.Speech` TTS 2-phrase WAV muxed to `.mp4` → actual `litert-lm` + `gemma-4-E2B-it` native audio PII detection → real FFmpeg `mute` & 1 kHz `bleep` verification, zero mocks).
+- `tests/test_static_frame_enhancements.py` — Zero-mock tests for `960×540` BGR `8×6` tile-grid diff (small 12px email & compact 3-char Chinese name), real `RapidOCR` `v5-mobile` Dirty-ROI partial OCR on a 3-frame `1280×720` video with shifting face + new `HKID`, retroactive static-run backfill, 1-frame motion gap bridging, and `StaticMode.OFF`.
