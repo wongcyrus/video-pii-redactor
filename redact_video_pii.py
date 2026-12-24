@@ -50,6 +50,7 @@ from presidio_analyzer.nlp_engine import NlpEngineProvider
 from presidio_image_redactor import ImageRedactorEngine  # noqa: F401
 from pydantic import BaseModel, Field
 from rich.console import Console
+from rich.table import Table
 from rich.progress import (
     BarColumn,
     Progress,
@@ -214,7 +215,7 @@ def _perfetto_lane_and_cat(name: str) -> tuple[int, str]:
         return 2, "ocr"
     if name == "presidio.analyze":
         return 2, "presidio"
-    if name == "llm_guard.batch" or name.startswith(
+    if name == "vlm.verify" or name == "llm_guard.batch" or name.startswith(
         ("invoke_workflow", "invoke_agent", "generate_content", "call_llm")
     ):
         return 3, "adk_gemma"
@@ -544,6 +545,34 @@ class VideoMetadata(BaseModel):
     sampled_frames: int
 
 
+class VlmVerifyMode(str, Enum):
+    KEYFRAMES = "keyframes"
+    SAMPLE = "sample"
+    NON_STATIC = "non-static"
+    ALL = "all"
+
+
+class VlmFlaggedFrame(BaseModel):
+    """Privacy-safe record of a frame flagged by local VLM visual QA (no raw PII text)."""
+
+    frame_idx: int = Field(ge=0)
+    timestamp_sec: float = Field(ge=0.0)
+    categories: list[str] = Field(default_factory=list)
+
+
+class VlmVerificationReport(BaseModel):
+    """Privacy-safe summary of local Gemma 4 Vision post-redaction verification."""
+
+    model: str
+    runtime: str
+    mode: str
+    sample_fps: Optional[float] = None
+    frames_checked: int = Field(ge=0)
+    total_frames: int = Field(ge=0)
+    passed: bool
+    flagged_frames: list[VlmFlaggedFrame] = Field(default_factory=list)
+
+
 class AuditReport(BaseModel):
     """Privacy-safe JSON audit log (never contains raw PII strings)."""
 
@@ -559,6 +588,7 @@ class AuditReport(BaseModel):
     total_redaction_segments: int
     segments: list[RedactionSegment]
     llm_guard: Optional[dict[str, object]] = None
+    vlm_verification: Optional[VlmVerificationReport] = None
 
 
 # ---------------------------------------------------------------------------
@@ -3215,6 +3245,629 @@ def render_redacted_video(
 
 
 # ---------------------------------------------------------------------------
+# Local Multimodal VLM Visual Verifier (--vlm-verify) & Hardware Benchmark (--benchmark)
+# ---------------------------------------------------------------------------
+
+_VLM_VERIFY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "has_pii": {"type": "boolean"},
+        "categories": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["has_pii", "categories"],
+}
+_VLM_VERIFY_SYSTEM = (
+    "You are a privacy auditor inspecting a single desktop screen recording frame "
+    "after redaction. Decide if ANY unredacted personal data (PII) is still clearly "
+    "visible: real person or student names, student/staff ID numbers, personal email "
+    "addresses, phone numbers, or personal account usernames. "
+    "Do NOT flag solid dark redaction bars, generic website/public URLs, course or "
+    "module codes, institution/company names, logos, menus, dates, or UI labels. "
+    "Answer strictly with JSON matching the schema; never copy raw PII strings."
+)
+_VLM_CONV_RESET_FRAMES = 12
+
+
+def _select_vlm_frame_indices(
+    video_path: Path,
+    mode: VlmVerifyMode,
+    sample_fps: float = 1.0,
+    scene_threshold: float = 12.0,
+    static_refresh_frames: int = 120,
+    scene_cooldown_sec: float = 0.25,
+) -> tuple[list[tuple[int, float]], int, float]:
+    """Scan a video via lightweight 320x180 grayscale frames and select indices for VLM QA."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video file: {video_path}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 0:
+        fps = 30.0
+
+    selected: list[tuple[int, float]] = []
+    frame_idx = 0
+    sample_interval = 1.0 / max(sample_fps, 0.1)
+    last_sample_t = -1e9
+    prev_small_gray: Optional[np.ndarray] = None
+    last_sampled_gray: Optional[np.ndarray] = None
+    last_ocr_gray: Optional[np.ndarray] = None
+    consecutive_static = 0
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            ts = frame_idx / fps
+            pick = False
+            if mode == VlmVerifyMode.ALL:
+                pick = True
+            else:
+                small_gray = cv2.cvtColor(
+                    cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
+                if mode == VlmVerifyMode.NON_STATIC:
+                    is_static = (
+                        last_ocr_gray is not None and _is_static_frame(last_ocr_gray, small_gray)
+                    )
+                    force_refresh = (
+                        static_refresh_frames > 0
+                        and consecutive_static >= static_refresh_frames
+                    )
+                    if is_static and not force_refresh:
+                        consecutive_static += 1
+                    else:
+                        pick = True
+                        consecutive_static = 0
+                        last_ocr_gray = small_gray
+                elif mode == VlmVerifyMode.SAMPLE:
+                    if frame_idx == 0 or (ts - last_sample_t) >= sample_interval:
+                        pick = True
+                        last_sample_t = ts
+                elif mode == VlmVerifyMode.KEYFRAMES:
+                    if frame_idx == 0:
+                        pick = True
+                    elif (
+                        prev_small_gray is not None
+                        and (ts - last_sample_t) >= scene_cooldown_sec
+                    ):
+                        diff_prev = float(np.mean(cv2.absdiff(prev_small_gray, small_gray)))
+                        diff_last = (
+                            float(np.mean(cv2.absdiff(last_sampled_gray, small_gray)))
+                            if last_sampled_gray is not None
+                            else diff_prev
+                        )
+                        if diff_prev >= scene_threshold or diff_last >= (scene_threshold * 1.5):
+                            pick = True
+                    if pick:
+                        last_sample_t = ts
+                        last_sampled_gray = small_gray
+                    prev_small_gray = small_gray
+
+            if pick:
+                selected.append((frame_idx, ts))
+            frame_idx += 1
+    finally:
+        cap.release()
+
+    return selected, frame_idx, fps
+
+
+def _build_litert_vision_engine(model_path: Path, try_gpu: bool):
+    """Open an in-process LiteRT-LM multimodal vision engine (GPU/GPU with CPU fallback)."""
+    if sys.version_info < (3, 11):
+        raise RuntimeError(
+            "--vlm-verify / --benchmark vlm needs Python 3.11+ (required by litert-lm-api); "
+            f"this interpreter is {sys.version_info.major}.{sys.version_info.minor}."
+        )
+    try:
+        import litert_lm
+    except ImportError as exc:
+        raise RuntimeError(
+            "--vlm-verify needs LiteRT-LM. Install once with:\n"
+            "  python -m pip install google-adk litert-lm-api litert-lm"
+        ) from exc
+
+    litert_lm.set_min_log_severity(litert_lm.LogSeverity.ERROR)
+    engine = None
+    runtime = "litert-lm (cpu/cpu)"
+    if try_gpu:
+        try:
+            engine = litert_lm.Engine(
+                str(model_path),
+                backend=litert_lm.Backend.GPU(),
+                vision_backend=litert_lm.Backend.GPU(),
+                max_num_images=1,
+            )
+            runtime = "litert-lm (gpu/gpu)"
+        except (ValueError, TypeError):
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            console.print(
+                f"[yellow]VLM GPU init failed ({type(exc).__name__}: {exc}); "
+                "falling back to CPU.[/yellow]"
+            )
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+            engine = None
+
+    if engine is None:
+        engine = litert_lm.Engine(
+            str(model_path),
+            backend=litert_lm.Backend.CPU(),
+            vision_backend=litert_lm.Backend.CPU(),
+            max_num_images=1,
+        )
+    return engine, runtime, litert_lm
+
+
+def _parse_vlm_reply(message: object) -> tuple[bool, list[str]]:
+    """Extract (has_pii, sanitized_categories) from a LiteRT-LM reply dict."""
+    if not isinstance(message, dict):
+        return False, []
+    text = "".join(
+        part.get("text", "")
+        for part in (message.get("content") or [])
+        if isinstance(part, dict)
+    )
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return False, []
+    try:
+        data = json.loads(text[start : end + 1])
+    except ValueError:
+        return False, []
+    has_pii = bool(data.get("has_pii", False))
+    raw_cats = data.get("categories") or []
+    cats = sorted(
+        {
+            re.sub(r"[^a-z0-9_]+", "_", str(c).strip().lower()).strip("_")[:24]
+            for c in raw_cats
+            if str(c).strip()
+        }
+    )
+    return has_pii, [c for c in cats if c]
+
+
+def verify_video_with_local_vlm(
+    video_path: Path,
+    model: str = LLM_GUARD_DEFAULT_MODEL,
+    try_gpu: bool = True,
+    mode: VlmVerifyMode = VlmVerifyMode.KEYFRAMES,
+    sample_fps: float = 1.0,
+    scene_threshold: float = 12.0,
+    static_refresh_frames: int = 120,
+    conv_reset_frames: int = _VLM_CONV_RESET_FRAMES,
+    tracer: Optional[object] = None,
+    engine_factory=None,
+) -> VlmVerificationReport:
+    """
+    Inspect selected frames of the rendered video locally using in-process
+    Gemma 4 E2B Vision on LiteRT-LM. Reuses one conversation and resets every
+    `conv_reset_frames` frames to keep ~4x speedup without KV-cache bloat.
+    """
+    active_tracer = tracer if tracer is not None else _NOOP_TRACER
+    expanded = Path(model).expanduser()
+    model_label = expanded.name if expanded.exists() else model
+
+    selected, total_frames, _ = _select_vlm_frame_indices(
+        video_path=video_path,
+        mode=mode,
+        sample_fps=sample_fps,
+        scene_threshold=scene_threshold,
+        static_refresh_frames=static_refresh_frames,
+    )
+    selected_map = dict(selected)
+    flagged: list[VlmFlaggedFrame] = []
+
+    with active_tracer.start_as_current_span("vlm.verify") as vlm_span:
+        if engine_factory is not None:
+            engine, runtime, lm_mod = engine_factory()
+        else:
+            model_path = resolve_litert_model_path(model)
+            engine, runtime, lm_mod = _build_litert_vision_engine(model_path, try_gpu=try_gpu)
+
+        conv = None
+        conv_uses = 0
+        response_format = lm_mod.ResponseFormat.json(_VLM_VERIFY_SCHEMA)
+        sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+
+        def _open_conv():
+            kwargs: dict[str, object] = {
+                "system_message": _VLM_VERIFY_SYSTEM,
+                "sampler_config": sampler,
+                "max_output_tokens": 128,
+            }
+            if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
+                lm_mod, "LiteRtLmConstraintProviderType"
+            ):
+                kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
+                    enable=True,
+                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+                )
+            if hasattr(lm_mod, "ThinkingConfig"):
+                kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
+            return engine.create_conversation(**kwargs)
+
+        cap = cv2.VideoCapture(str(video_path))
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Failed to open video file for VLM QA: {video_path}")
+            f_idx = 0
+            checked = 0
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]Local VLM QA (Gemma 4 Vision)[/bold cyan]"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} frames"),
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                task_id = progress.add_task("vlm", total=max(len(selected), 1))
+                while checked < len(selected):
+                    ret, frame = cap.read()
+                    if not ret:
+                        break
+                    if f_idx in selected_map:
+                        ok_enc, buf = cv2.imencode(".png", frame)
+                        if ok_enc:
+                            if conv is None or conv_uses >= max(1, conv_reset_frames):
+                                if conv is not None:
+                                    conv.close()
+                                conv = _open_conv()
+                                conv_uses = 0
+                            prompt_msg = lm_mod.Contents(
+                                [
+                                    lm_mod.Content.ImageBytes(buf.tobytes()),
+                                    lm_mod.Content.Text(
+                                        "Inspect this frame for any visible unredacted PII. "
+                                        "Reply with JSON only."
+                                    ),
+                                ]
+                            )
+                            reply = conv.send_message(prompt_msg, response_format=response_format)
+                            conv_uses += 1
+                            has_pii, cats = _parse_vlm_reply(reply)
+                            if has_pii:
+                                flagged.append(
+                                    VlmFlaggedFrame(
+                                        frame_idx=f_idx,
+                                        timestamp_sec=round(selected_map[f_idx], 3),
+                                        categories=cats,
+                                    )
+                                )
+                        checked += 1
+                        progress.update(task_id, advance=1)
+                    f_idx += 1
+        finally:
+            cap.release()
+            if conv is not None:
+                try:
+                    conv.close()
+                except Exception:
+                    pass
+            try:
+                engine.close()
+            except Exception:
+                pass
+
+        passed = len(flagged) == 0
+        vlm_span.set_attribute("mode", mode.value)
+        vlm_span.set_attribute("frames_checked", len(selected))
+        vlm_span.set_attribute("flagged_count", len(flagged))
+        vlm_span.set_attribute("passed", passed)
+        vlm_span.set_attribute("runtime", runtime)
+        return VlmVerificationReport(
+            model=model_label,
+            runtime=runtime,
+            mode=mode.value,
+            sample_fps=round(sample_fps, 3) if mode == VlmVerifyMode.SAMPLE else None,
+            frames_checked=len(selected),
+            total_frames=total_frames,
+            passed=passed,
+            flagged_frames=flagged,
+        )
+
+
+def _estimate_eta_str(frame_count: int, sec_per_frame: float) -> str:
+    """Format estimated duration for processing `frame_count` frames at `sec_per_frame`."""
+    if frame_count <= 0 or sec_per_frame <= 0.0:
+        return "0s"
+    return _format_duration(frame_count * sec_per_frame)
+
+
+def _scan_video_profile(
+    video_path: Path,
+    scene_threshold: float = 12.0,
+    static_refresh_frames: int = 120,
+    scene_cooldown_sec: float = 0.25,
+) -> tuple[int, float, float, int, int, list[np.ndarray]]:
+    """
+    Fast 320x180 grayscale scan returning
+    (total_frames, fps, duration_sec, non_static_count, keyframe_count, sample_bgr_frames).
+    """
+    non_static_sel, total_frames, fps = _select_vlm_frame_indices(
+        video_path=video_path,
+        mode=VlmVerifyMode.NON_STATIC,
+        scene_threshold=scene_threshold,
+        static_refresh_frames=static_refresh_frames,
+        scene_cooldown_sec=scene_cooldown_sec,
+    )
+    keyframe_sel, _, _ = _select_vlm_frame_indices(
+        video_path=video_path,
+        mode=VlmVerifyMode.KEYFRAMES,
+        scene_threshold=scene_threshold,
+        static_refresh_frames=static_refresh_frames,
+        scene_cooldown_sec=scene_cooldown_sec,
+    )
+    duration_sec = total_frames / fps if total_frames > 0 else 0.0
+    non_static_indices = [idx for idx, _ in non_static_sel] or [0]
+    if len(non_static_indices) >= 3:
+        picks = [
+            non_static_indices[0],
+            non_static_indices[len(non_static_indices) // 2],
+            non_static_indices[-1],
+        ]
+    else:
+        picks = (non_static_indices + [non_static_indices[-1]] * 3)[:3]
+
+    wanted = set(picks)
+    frames_by_idx: dict[int, np.ndarray] = {}
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        idx = 0
+        max_pick = max(wanted)
+        while idx <= max_pick:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if idx in wanted:
+                frames_by_idx[idx] = frame
+            idx += 1
+    finally:
+        cap.release()
+
+    sample_frames = [frames_by_idx[i] for i in picks if i in frames_by_idx]
+    if not sample_frames:
+        sample_frames = [np.zeros((720, 1280, 3), dtype=np.uint8)]
+    while len(sample_frames) < 3:
+        sample_frames.append(sample_frames[-1])
+    return (
+        total_frames,
+        fps,
+        duration_sec,
+        len(non_static_sel),
+        len(keyframe_sel),
+        sample_frames[:3],
+    )
+
+
+def run_hardware_benchmark(
+    video_path: Path,
+    models_arg: Optional[str] = None,
+    use_gpu: bool = True,
+    llm_guard_model: str = LLM_GUARD_DEFAULT_MODEL,
+    scene_threshold: float = 12.0,
+    static_refresh_frames: int = 120,
+) -> None:
+    """
+    Calibrate OCR and optional local VLM verifier speed on 3 real frames from
+    `video_path` (1 warm-up + 2 timed) and print privacy-safe Rich ETA tables.
+    Never modifies any redacted video or audit report.
+    """
+    with console.status("[bold cyan]Scanning video profile (320x180 grayscale)...[/bold cyan]"):
+        total_frames, fps, duration_sec, non_static_count, keyframe_count, sample_frames = (
+            _scan_video_profile(
+                video_path=video_path,
+                scene_threshold=scene_threshold,
+                static_refresh_frames=static_refresh_frames,
+            )
+        )
+
+    if models_arg:
+        requested = [m.strip().lower() for m in models_arg.split(",") if m.strip()]
+    else:
+        requested = ["v5-mobile", "v5-server"]
+        try:
+            resolve_litert_model_path(llm_guard_model)
+            requested.append("vlm")
+        except RuntimeError:
+            pass
+        if shutil.which("tesseract") is not None:
+            requested.append("tesseract")
+
+    has_v3 = _has_rapidocr_v3()
+    cuda_ok = probe_rapidocr_cuda() if (use_gpu and any(m in ("v5-mobile", "v5-server") for m in requested)) else False
+
+    console.print(
+        f"[bold]Video Profile:[/bold] {video_path.name} | "
+        f"{duration_sec:.2f}s ({total_frames:,} frames @ {fps:.2f} fps) | "
+        f"non-static: [cyan]{non_static_count:,}[/cyan] | keyframes: [cyan]{keyframe_count:,}[/cyan]"
+    )
+    console.print(
+        f"[bold]Hardware Probe:[/bold] RapidOCR={'v3 (PP-OCRv5)' if has_v3 else 'v4 legacy'} | "
+        f"CUDA={'enabled' if cuda_ok else 'CPU'} | requested={', '.join(requested)}"
+    )
+
+    f_1fps = max(1, int(round(duration_sec * 1.0)))
+    f_2fps = max(1, int(round(duration_sec * 2.0)))
+    f_05fps = max(1, int(round(duration_sec * 0.5)))
+
+    ocr_table = Table(title="OCR Model Benchmark & Local ETA (1 warm-up + 2 timed frames)")
+    ocr_table.add_column("Model", style="bold")
+    ocr_table.add_column("Backend")
+    ocr_table.add_column("Avg ms/frame", justify="right")
+    ocr_table.add_column(f"All non-static ({non_static_count:,})", justify="right")
+    ocr_table.add_column(f"2.0 FPS ({f_2fps:,})", justify="right")
+    ocr_table.add_column(f"1.0 FPS ({f_1fps:,})", justify="right")
+    ocr_rows = 0
+
+    for name in requested:
+        if name in ("v5-mobile", "v5-server"):
+            tier = "mobile" if name == "v5-mobile" else "server"
+            backend_label = "GPU CUDA" if cuda_ok else "CPU"
+            try:
+                engine = (
+                    _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model=tier)
+                    if has_v3
+                    else _get_rapidocr(use_cuda=cuda_ok, resolved_model=tier)
+                )
+                _parse_rapidocr_output(engine(sample_frames[0]))
+                times: list[float] = []
+                for frm in sample_frames[1:3]:
+                    t0 = time.monotonic()
+                    _parse_rapidocr_output(engine(frm))
+                    times.append(time.monotonic() - t0)
+                avg_s = sum(times) / len(times)
+                ocr_table.add_row(
+                    f"PP-OCRv5 {tier}" if has_v3 else f"PP-OCRv4 legacy ({tier})",
+                    backend_label,
+                    f"{avg_s * 1000.0:.1f}",
+                    _estimate_eta_str(non_static_count, avg_s),
+                    _estimate_eta_str(f_2fps, avg_s),
+                    _estimate_eta_str(f_1fps, avg_s),
+                )
+                ocr_rows += 1
+            except Exception as exc:
+                ocr_table.add_row(name, f"error: {type(exc).__name__}", "-", "-", "-", "-")
+                ocr_rows += 1
+        elif name == "tesseract":
+            if shutil.which("tesseract") is None:
+                ocr_table.add_row("tesseract", "not installed", "-", "-", "-", "-")
+                ocr_rows += 1
+                continue
+            try:
+                t_lang = configure_tesseract()
+                extract_ocr_lines(sample_frames[0], t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT)
+                times = []
+                for frm in sample_frames[1:3]:
+                    t0 = time.monotonic()
+                    extract_ocr_lines(frm, t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT)
+                    times.append(time.monotonic() - t0)
+                avg_s = sum(times) / len(times)
+                ocr_table.add_row(
+                    f"tesseract ({t_lang})",
+                    "CPU",
+                    f"{avg_s * 1000.0:.1f}",
+                    _estimate_eta_str(non_static_count, avg_s),
+                    _estimate_eta_str(f_2fps, avg_s),
+                    _estimate_eta_str(f_1fps, avg_s),
+                )
+                ocr_rows += 1
+            except Exception as exc:
+                ocr_table.add_row("tesseract", f"error: {type(exc).__name__}", "-", "-", "-", "-")
+                ocr_rows += 1
+
+    if ocr_rows:
+        console.print(ocr_table)
+
+    if "vlm" in requested:
+        try:
+            model_path = resolve_litert_model_path(llm_guard_model)
+            engine, runtime, lm_mod = _build_litert_vision_engine(model_path, try_gpu=use_gpu)
+            conv = None
+            try:
+                response_format = lm_mod.ResponseFormat.json(_VLM_VERIFY_SCHEMA)
+                sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+
+                def _new_conv():
+                    kwargs: dict[str, object] = {
+                        "system_message": _VLM_VERIFY_SYSTEM,
+                        "sampler_config": sampler,
+                        "max_output_tokens": 128,
+                    }
+                    if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
+                        lm_mod, "LiteRtLmConstraintProviderType"
+                    ):
+                        kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
+                            enable=True,
+                            provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+                        )
+                    if hasattr(lm_mod, "ThinkingConfig"):
+                        kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
+                    return engine.create_conversation(**kwargs)
+
+                pngs: list[bytes] = []
+                for frm in sample_frames[:3]:
+                    _, buf = cv2.imencode(".png", frm)
+                    pngs.append(buf.tobytes())
+
+                def _msg(png_bytes: bytes):
+                    return lm_mod.Contents(
+                        [
+                            lm_mod.Content.ImageBytes(png_bytes),
+                            lm_mod.Content.Text(
+                                "Inspect this frame for any visible unredacted PII. "
+                                "Reply with JSON only."
+                            ),
+                        ]
+                    )
+
+                # Warm-up (fresh conv)
+                with _new_conv() as c_warm:
+                    c_warm.send_message(_msg(pngs[0]), response_format=response_format)
+
+                # 1 fresh-conv timing
+                t_fresh = time.monotonic()
+                with _new_conv() as c_fresh:
+                    c_fresh.send_message(_msg(pngs[1]), response_format=response_format)
+                fresh_s = time.monotonic() - t_fresh
+
+                # 2 reused-conv timings
+                conv = _new_conv()
+                reused_times: list[float] = []
+                for p_bytes in pngs[1:3]:
+                    t_r = time.monotonic()
+                    conv.send_message(_msg(p_bytes), response_format=response_format)
+                    reused_times.append(time.monotonic() - t_r)
+                reused_s = sum(reused_times) / len(reused_times)
+
+                vlm_table = Table(
+                    title=f"Local VLM Verifier Benchmark ({Path(model_path).parent.name}, {runtime})"
+                )
+                vlm_table.add_column("Strategy", style="bold")
+                vlm_table.add_column("Frames", justify="right")
+                vlm_table.add_column(f"Reused conv ({reused_s * 1000.0:.0f} ms/fr)", justify="right")
+                vlm_table.add_column(f"Fresh conv ({fresh_s * 1000.0:.0f} ms/fr)", justify="right")
+                for label, cnt in (
+                    ("keyframes", keyframe_count),
+                    ("0.5 FPS", f_05fps),
+                    ("1.0 FPS", f_1fps),
+                    ("2.0 FPS", f_2fps),
+                    ("non-static", non_static_count),
+                    ("all", total_frames),
+                ):
+                    vlm_table.add_row(
+                        label,
+                        f"{cnt:,}",
+                        _estimate_eta_str(cnt, reused_s),
+                        _estimate_eta_str(cnt, fresh_s),
+                    )
+                console.print(vlm_table)
+            finally:
+                if conv is not None:
+                    try:
+                        conv.close()
+                    except Exception:
+                        pass
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+        except Exception as exc:
+            console.print(f"[yellow]VLM benchmark skipped:[/yellow] {type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -3395,8 +4048,47 @@ def main(
         case_sensitive=False,
         help="Trace output format: 'jsonl', 'perfetto' (ui.perfetto.dev), or 'both'.",
     ),
+    vlm_verify: bool = typer.Option(
+        False,
+        "--vlm-verify",
+        help="Run 100% local Gemma 4 E2B Vision QA on the rendered output video (zero cloud egress).",
+    ),
+    vlm_verify_mode: VlmVerifyMode = typer.Option(
+        VlmVerifyMode.KEYFRAMES,
+        "--vlm-verify-mode",
+        case_sensitive=False,
+        help="Frame selection mode for --vlm-verify: 'keyframes', 'sample', 'non-static', or 'all'.",
+    ),
+    vlm_verify_fps: float = typer.Option(
+        1.0,
+        "--vlm-verify-fps",
+        min=0.1,
+        max=30.0,
+        help="Sampling rate in FPS when --vlm-verify-mode sample is used.",
+    ),
+    benchmark: bool = typer.Option(
+        False,
+        "--benchmark",
+        help="Measure local OCR/VLM speed on 3 real frames and print ETA tables without rendering.",
+    ),
+    benchmark_models: Optional[str] = typer.Option(
+        None,
+        "--benchmark-models",
+        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,vlm.",
+    ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
+    if benchmark:
+        run_hardware_benchmark(
+            video_path=input_video,
+            models_arg=benchmark_models,
+            use_gpu=use_gpu,
+            llm_guard_model=llm_guard_model,
+            scene_threshold=scene_threshold,
+            static_refresh_frames=static_refresh_frames,
+        )
+        return
+
     output_video = output or input_video.with_name(f"{input_video.stem}_redacted.mp4")
     report_path = input_video.with_name(f"{input_video.stem}_redaction_report.json")
     trace_enabled = trace or (trace_output is not None)
@@ -3652,6 +4344,23 @@ def main(
                 output_bytes = output_video.stat().st_size if output_video.exists() else 0
                 render_span.set_attribute("output_bytes", output_bytes)
 
+            # 5b. Optional 100% local Gemma 4 E2B Vision QA (--vlm-verify)
+            vlm_report: Optional[VlmVerificationReport] = None
+            if vlm_verify:
+                vlm_try_gpu = use_gpu and (
+                    encoder == "h264_nvenc" or shutil.which("nvidia-smi") is not None
+                )
+                vlm_report = verify_video_with_local_vlm(
+                    video_path=output_video,
+                    model=llm_guard_model,
+                    try_gpu=vlm_try_gpu,
+                    mode=vlm_verify_mode,
+                    sample_fps=vlm_verify_fps,
+                    scene_threshold=scene_threshold,
+                    static_refresh_frames=static_refresh_frames,
+                    tracer=tracer,
+                )
+
             # 6. Write privacy-safe JSON audit report
             with tracer.start_as_current_span("audit_report.write") as report_span:
                 report = AuditReport(
@@ -3667,6 +4376,7 @@ def main(
                     total_redaction_segments=len(merged_segments),
                     segments=merged_segments,
                     llm_guard=guard.summary() if guard is not None else preserved_llm_guard,
+                    vlm_verification=vlm_report,
                 )
                 report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
                 report_span.set_attribute("output_file", report_path.name)
@@ -3681,6 +4391,15 @@ def main(
                 console.print(f"  OTel Trace (JSONL):    {active_jsonl_path}")
             if active_perfetto_path is not None:
                 console.print(f"  OTel Trace (Perfetto): {active_perfetto_path}")
+            if vlm_report is not None:
+                status_label = "[bold green]PASSED[/bold green]" if vlm_report.passed else "[bold yellow]FLAGGED[/bold yellow]"
+                console.print(
+                    f"  Local VLM QA:   {status_label} ({vlm_report.frames_checked} frames, "
+                    f"{vlm_report.runtime})"
+                )
+                for ff in vlm_report.flagged_frames:
+                    cats = ", ".join(ff.categories) if ff.categories else "pii"
+                    console.print(f"    Flagged frame {ff.frame_idx} (t={ff.timestamp_sec:.2f}s): {cats}")
             if preview_frames:
                 console.print(f"  Debug Previews: {preview_dir.resolve()}")
 

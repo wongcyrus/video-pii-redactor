@@ -458,5 +458,209 @@ class TestRapidOcrV3AndModelSelection(unittest.TestCase):
             self.assertEqual(header["ocr_model"], "server")
 
 
+class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
+    def _write_scene_clip(self, path: pathlib.Path) -> None:
+        # 10 frames @ 10 fps (1.0s): 4 bright, 3 dark (scene change at 4), 3 bright (scene change at 7)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        vw = cv2.VideoWriter(str(path), fourcc, 10.0, (320, 180))
+        bright = np.full((180, 320, 3), 240, dtype=np.uint8)
+        dark = np.full((180, 320, 3), 30, dtype=np.uint8)
+        for frm in [bright] * 4 + [dark] * 3 + [bright] * 3:
+            vw.write(frm)
+        vw.release()
+
+    def test_select_vlm_frame_indices_all_four_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "scenes.mp4"
+            self._write_scene_clip(clip)
+
+            all_sel, total, fps = rvp._select_vlm_frame_indices(clip, rvp.VlmVerifyMode.ALL)
+            self.assertEqual(total, 10)
+            self.assertAlmostEqual(fps, 10.0, delta=0.1)
+            self.assertEqual(len(all_sel), 10)
+
+            ns_sel, _, _ = rvp._select_vlm_frame_indices(clip, rvp.VlmVerifyMode.NON_STATIC)
+            self.assertEqual([i for i, _ in ns_sel], [0, 4, 7])
+
+            kf_sel, _, _ = rvp._select_vlm_frame_indices(
+                clip, rvp.VlmVerifyMode.KEYFRAMES, scene_threshold=12.0, scene_cooldown_sec=0.1
+            )
+            self.assertEqual([i for i, _ in kf_sel], [0, 4, 7])
+
+            samp_sel, _, _ = rvp._select_vlm_frame_indices(
+                clip, rvp.VlmVerifyMode.SAMPLE, sample_fps=2.0
+            )
+            self.assertEqual([i for i, _ in samp_sel], [0, 5])
+
+    def test_verify_video_with_local_vlm_reuse_reset_flagging_and_cleanup(self) -> None:
+        from types import SimpleNamespace
+
+        conv_created = 0
+        conv_closed = 0
+        engine_closed = False
+        send_calls = 0
+
+        class FakeConv:
+            def send_message(self, msg, response_format=None):
+                nonlocal send_calls
+                send_calls += 1
+                if send_calls == 3:
+                    return {
+                        "content": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "has_pii": True,
+                                        "categories": ["Email Address", "PERSON", "email_address"],
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                return {"content": [{"text": json.dumps({"has_pii": False, "categories": []})}]}
+
+            def close(self):
+                nonlocal conv_closed
+                conv_closed += 1
+
+        class FakeEngine:
+            def create_conversation(self, **kwargs):
+                nonlocal conv_created
+                conv_created += 1
+                return FakeConv()
+
+            def close(self):
+                nonlocal engine_closed
+                engine_closed = True
+
+        fake_lm = SimpleNamespace(
+            ResponseFormat=SimpleNamespace(json=lambda schema: schema),
+            SamplerConfig=lambda **kwargs: kwargs,
+            ConstrainedDecodingConfig=lambda **kwargs: kwargs,
+            LiteRtLmConstraintProviderType=SimpleNamespace(LL_GUIDANCE="LL_GUIDANCE"),
+            ThinkingConfig=lambda **kwargs: kwargs,
+            Contents=lambda items: items,
+            Content=SimpleNamespace(ImageBytes=lambda b: b, Text=lambda t: t),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "vlm.mp4"
+            self._write_scene_clip(clip)
+            # 5 frames sampled @ 5 fps with conv_reset_frames=2 -> 3 conversations created & closed
+            rep = rvp.verify_video_with_local_vlm(
+                video_path=clip,
+                mode=rvp.VlmVerifyMode.SAMPLE,
+                sample_fps=5.0,
+                conv_reset_frames=2,
+                engine_factory=lambda: (FakeEngine(), "litert-lm (gpu/gpu)", fake_lm),
+            )
+
+        self.assertEqual(rep.frames_checked, 5)
+        self.assertEqual(conv_created, 3)
+        self.assertEqual(conv_closed, 3)
+        self.assertTrue(engine_closed)
+        self.assertFalse(rep.passed)
+        self.assertEqual(len(rep.flagged_frames), 1)
+        self.assertEqual(rep.flagged_frames[0].frame_idx, 4)
+        self.assertEqual(rep.flagged_frames[0].categories, ["email_address", "person"])
+
+        audit = rvp.AuditReport(
+            generated_at_utc="2026-12-24T00:00:00+00:00",
+            mode=rvp.RedactionMode.BOX,
+            encoder="libx264",
+            ocr_languages="ch+en",
+            padding_px=6,
+            sample_fps=2.0,
+            scene_threshold=12.0,
+            video=rvp.VideoMetadata(
+                input_file="in.mp4",
+                output_file="out.mp4",
+                width=320,
+                height=180,
+                fps=10.0,
+                duration_sec=1.0,
+                total_frames=10,
+                sampled_frames=10,
+            ),
+            entity_summary={},
+            total_redaction_segments=0,
+            segments=[],
+            vlm_verification=rep,
+        )
+        dumped = json.loads(audit.model_dump_json())
+        self.assertFalse(dumped["vlm_verification"]["passed"])
+        self.assertEqual(dumped["vlm_verification"]["runtime"], "litert-lm (gpu/gpu)")
+
+    def test_verify_video_with_local_vlm_closes_engine_on_exception(self) -> None:
+        from types import SimpleNamespace
+
+        engine_closed = False
+
+        class BoomConv:
+            def send_message(self, msg, response_format=None):
+                raise RuntimeError("boom")
+
+            def close(self):
+                pass
+
+        class BoomEngine:
+            def create_conversation(self, **kwargs):
+                return BoomConv()
+
+            def close(self):
+                nonlocal engine_closed
+                engine_closed = True
+
+        fake_lm = SimpleNamespace(
+            ResponseFormat=SimpleNamespace(json=lambda schema: schema),
+            SamplerConfig=lambda **kwargs: kwargs,
+            Contents=lambda items: items,
+            Content=SimpleNamespace(ImageBytes=lambda b: b, Text=lambda t: t),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "boom.mp4"
+            self._write_scene_clip(clip)
+            with self.assertRaises(RuntimeError):
+                rvp.verify_video_with_local_vlm(
+                    video_path=clip,
+                    mode=rvp.VlmVerifyMode.KEYFRAMES,
+                    engine_factory=lambda: (BoomEngine(), "litert-lm (gpu/gpu)", fake_lm),
+                )
+        self.assertTrue(engine_closed)
+
+    def test_benchmark_eta_and_cli_leaves_no_outputs(self) -> None:
+        from typer.testing import CliRunner
+
+        self.assertEqual(rvp._estimate_eta_str(100, 0.5), "50s")
+        self.assertEqual(rvp._estimate_eta_str(0, 1.0), "0s")
+        self.assertEqual(rvp._estimate_eta_str(3600, 1.0), "1h 00m 00s")
+
+        runner = CliRunner()
+        help_res = runner.invoke(rvp.app, ["--help"], env={"COLUMNS": "160"})
+        self.assertEqual(help_res.exit_code, 0)
+        for flag in (
+            "--vlm-verify",
+            "--vlm-verify-mode",
+            "--vlm-verify-fps",
+            "--benchmark",
+            "--benchmark-models",
+        ):
+            self.assertIn(flag, help_res.output)
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "bench.mp4"
+            self._write_scene_clip(clip)
+            with patch.object(rvp, "run_hardware_benchmark") as mock_bench:
+                res = runner.invoke(
+                    rvp.app,
+                    [str(clip), "--benchmark", "--benchmark-models", "v5-mobile,vlm"],
+                )
+            self.assertEqual(res.exit_code, 0, res.output)
+            mock_bench.assert_called_once()
+            self.assertFalse((pathlib.Path(td) / "bench_redacted.mp4").exists())
+            self.assertFalse((pathlib.Path(td) / "bench_redaction_report.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
