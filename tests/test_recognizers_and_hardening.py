@@ -944,6 +944,19 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
                 self.assertEqual(res2.exit_code, 0, res2.output)
                 self.assertIn("loaded from local cache", res2.output)
                 self.assertIn("OCR Model Benchmark", res2.output)
+                self.assertIn("Opt. Workers", res2.output)
+                self.assertIn("Eff. ms/frame", res2.output)
+                self.assertIn("optimal_workers", raw_cache)
+                self.assertIsInstance(
+                    rvp._lookup_optimal_ocr_workers(
+                        rvp.OcrEngine.RAPIDOCR,
+                        rvp.OcrModel.MOBILE,
+                        use_gpu=True,
+                        width=320,
+                        height=180,
+                    ),
+                    int,
+                )
                 self.assertIn("Local Gemma 4 Text Guard Benchmark", res2.output)
                 self.assertIn("Local Gemma 4 Audio PII Benchmark", res2.output)
                 self.assertNotIn("~15%", res2.output)
@@ -1093,6 +1106,48 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             self.assertEqual(len(collected), 10)
             self.assertTrue(closed_stdout)
             self.assertTrue(terminated)
+
+    def test_benchmark_ocr_worker_sweep_finds_optimum_and_stops_early(self) -> None:
+        import threading
+        import time as _time
+
+        frames = [np.zeros((90, 160, 3), dtype=np.uint8) for _ in range(3)]
+
+        # 1. Scales cleanly 1w -> 2w (~50% lower eff ms), saturates at 2 slots (< 8% gain at 4w -> stops before 6w)
+        sem = threading.Semaphore(2)
+        created = 0
+
+        def _factory_plateau():
+            nonlocal created
+            created += 1
+
+            def _run(_img):
+                with sem:
+                    _time.sleep(0.025)
+
+            return _run
+
+        res = rvp._benchmark_ocr_worker_sweep(frames, _factory_plateau, (1, 2, 4, 6))
+        self.assertEqual(res["optimal_workers"], 2)
+        self.assertIn("1", res["worker_sweep"])
+        self.assertIn("2", res["worker_sweep"])
+        self.assertIn("4", res["worker_sweep"])
+        self.assertNotIn("6", res["worker_sweep"])
+        self.assertLess(res["effective_s"], res["single_s"])
+
+        # 2. Gracefully stops & returns valid optimum when worker #2 fails (simulated OOM)
+        built = 0
+
+        def _factory_oom():
+            nonlocal built
+            built += 1
+            if built >= 2:
+                raise RuntimeError("simulated VRAM OOM")
+            return lambda _img: _time.sleep(0.002)
+
+        res_oom = rvp._benchmark_ocr_worker_sweep(frames, _factory_oom, (1, 2, 4))
+        self.assertEqual(res_oom["optimal_workers"], 1)
+        self.assertEqual(list(res_oom["worker_sweep"].keys()), ["1"])
 
     def test_vlm_and_audio_use_adk_with_conv_reuse_and_scrubbed_traces(self) -> None:
         from types import SimpleNamespace

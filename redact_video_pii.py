@@ -3202,15 +3202,32 @@ def process_video_frames_parallel(
     duration_sec = total_frames / fps if total_frames > 0 else 0.0
 
     cpu_total = os.cpu_count() or 4
-    auto_tune = workers <= 0
-    if ocr_engine == OcrEngine.RAPIDOCR:
-        max_auto_cap = 2 if use_cuda else min(cpu_total, 8)
-    else:
-        max_auto_cap = cpu_total
-    pool_max = max_auto_cap if auto_tune else workers
-    target_concurrency = (
-        max(2, min(max_auto_cap, max_auto_cap // 2)) if auto_tune else workers
+    bench_workers = (
+        _lookup_optimal_ocr_workers(
+            ocr_engine=ocr_engine,
+            ocr_model=ocr_model,
+            use_gpu=use_cuda,
+            width=width,
+            height=height,
+        )
+        if workers <= 0
+        else None
     )
+    if bench_workers is not None:
+        auto_tune = False
+        pool_max = bench_workers
+        target_concurrency = bench_workers
+        console.print(f"[bold]Auto workers:[/bold] {bench_workers} (from hardware benchmark)")
+    else:
+        auto_tune = workers <= 0
+        if ocr_engine == OcrEngine.RAPIDOCR:
+            max_auto_cap = 2 if use_cuda else min(cpu_total, 8)
+        else:
+            max_auto_cap = cpu_total
+        pool_max = max_auto_cap if auto_tune else workers
+        target_concurrency = (
+            max(2, min(max_auto_cap, max_auto_cap // 2)) if auto_tune else workers
+        )
 
     if pool_max > 1:
         # Prevent each Tesseract subprocess from spawning multiple OpenMP threads
@@ -5475,6 +5492,132 @@ def refine_flagged_frames_and_rerender(
     }
 
 
+def _lookup_optimal_ocr_workers(
+    ocr_engine: OcrEngine,
+    ocr_model: OcrModel | str,
+    use_gpu: bool,
+    width: int,
+    height: int,
+    llm_guard_model: str = LLM_GUARD_DEFAULT_MODEL,
+) -> Optional[int]:
+    """Return cached optimal parallel OCR worker count for this machine, or None."""
+    if width <= 0 or height <= 0:
+        return None
+    if ocr_engine == OcrEngine.TESSERACT:
+        model_name = "tesseract"
+    else:
+        resolved = _resolve_ocr_model(ocr_model, use_cuda=use_gpu)
+        model_name = "v5-server" if resolved == "server" else "v5-mobile"
+    cache_data = _load_benchmark_cache(_benchmark_cache_path())
+    entries = cache_data.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    pkey = _hardware_profile_key(
+        use_gpu=use_gpu,
+        width=width,
+        height=height,
+        llm_guard_model=llm_guard_model,
+        resolution_independent=False,
+    )
+    bucket = entries.get(pkey)
+    if not isinstance(bucket, dict):
+        return None
+    rec = bucket.get(model_name)
+    if not isinstance(rec, dict) or rec.get("ocr_sweep_version") != 2:
+        return None
+    raw_w = rec.get("optimal_workers")
+    if isinstance(raw_w, int) and raw_w >= 1:
+        return max(1, min(8, raw_w))
+    return None
+
+
+def _benchmark_ocr_worker_sweep(
+    sample_frames: list[np.ndarray],
+    worker_fn_factory,
+    candidates: Iterable[int],
+    min_improvement_ratio: float = 0.08,
+) -> dict[str, object]:
+    """
+    Sweep ascending parallel OCR worker counts to find the throughput optimum.
+    Uses a Queue-managed pool of warmed worker callables so concurrent threads
+    never share an engine instance, and stops early when improvement < 8% or
+    when a worker fails to initialize (e.g., VRAM OOM).
+    """
+    import queue as _queue
+
+    cand_list = [int(w) for w in candidates if int(w) >= 1]
+    if not cand_list:
+        cand_list = [1]
+    frames = sample_frames if sample_frames else [np.zeros((180, 320, 3), dtype=np.uint8)]
+
+    workers: list[object] = []
+    sweep: dict[str, float] = {}
+    best_w = cand_list[0]
+    best_s = float("inf")
+    single_s: Optional[float] = None
+
+    for w in cand_list:
+        try:
+            while len(workers) < w:
+                fn = worker_fn_factory()
+                fn(frames[0])  # warm up newly created engine
+                workers.append(fn)
+        except Exception:
+            if single_s is not None:
+                break
+            raise
+
+        pool_q: _queue.Queue = _queue.Queue()
+        for fn in workers[:w]:
+            pool_q.put(fn)
+
+        batch_n = max(4, w * 2)
+
+        def _run_one(idx: int) -> None:
+            fn = pool_q.get()
+            try:
+                fn(frames[idx % len(frames)])
+            finally:
+                pool_q.put(fn)
+
+        try:
+            t0 = time.perf_counter()
+            if w == 1:
+                for i in range(batch_n):
+                    _run_one(i)
+            else:
+                with ThreadPoolExecutor(max_workers=w) as executor:
+                    futs = [executor.submit(_run_one, i) for i in range(batch_n)]
+                    for fut in futs:
+                        fut.result()
+            wall_s = time.perf_counter() - t0
+            eff_s = wall_s / float(batch_n)
+        except Exception:
+            if single_s is not None:
+                break
+            raise
+
+        sweep[str(w)] = round(eff_s * 1000.0, 1)
+        if single_s is None:
+            single_s = eff_s
+            best_s = eff_s
+            best_w = w
+            continue
+
+        if eff_s <= best_s * (1.0 - min_improvement_ratio):
+            best_s = eff_s
+            best_w = w
+        else:
+            break
+
+    return {
+        "optimal_workers": best_w,
+        "effective_s": best_s,
+        "single_s": single_s if single_s is not None else best_s,
+        "worker_sweep": sweep,
+    }
+
+
 def _lookup_parallel_supported(
     use_gpu: bool,
     width: int,
@@ -6233,8 +6376,15 @@ def run_hardware_benchmark(
         )
         profile_keys[name] = pkey
         bucket = cache_entries.get(pkey)
-        if not refresh_benchmark and isinstance(bucket, dict) and isinstance(bucket.get(name), dict):
-            cached_results[name] = dict(bucket[name])
+        rec = bucket.get(name) if isinstance(bucket, dict) else None
+        is_ocr_model = name in ("v5-mobile", "v5-server", "tesseract")
+        cache_valid = (
+            not refresh_benchmark
+            and isinstance(rec, dict)
+            and (not is_ocr_model or rec.get("ocr_sweep_version") == 2)
+        )
+        if cache_valid:
+            cached_results[name] = dict(rec)
         else:
             cache_misses.append(name)
 
@@ -6361,10 +6511,13 @@ def run_hardware_benchmark(
             "zero OCR/AI)[/dim]"
         )
 
-    ocr_table = Table(title="OCR Model Benchmark & Local ETA (3-frame seek: 1 warm-up + 2 timed)")
+    ocr_table = Table(
+        title="OCR Model Benchmark & Local ETA (parallel worker sweep on 3 seeked frames)"
+    )
     ocr_table.add_column("Model", style="bold")
     ocr_table.add_column("Backend")
-    ocr_table.add_column("Avg ms/frame", justify="right")
+    ocr_table.add_column("Opt. Workers", justify="right")
+    ocr_table.add_column("Eff. ms/frame", justify="right")
     ocr_table.add_column(f"1.0 FPS ({f_1fps:,})", justify="right")
     ocr_table.add_column(f"2.0 FPS ({f_2fps:,})", justify="right")
     if static_profile is not None:
@@ -6372,12 +6525,14 @@ def run_hardware_benchmark(
     ocr_table.add_column(f"All frames ({total_frames:,})", justify="right")
     ocr_rows = 0
     captured_ocr_lines: list[str] = []
+    sweep_notes: list[str] = []
 
-    def _add_ocr_row(label: str, backend: str, avg_s: float) -> None:
+    def _add_ocr_row(label: str, backend: str, opt_w: int, avg_s: float) -> None:
         nonlocal ocr_rows
         row = [
             label,
             backend,
+            f"{opt_w}w",
             f"{avg_s * 1000.0:.1f}",
             _estimate_eta_str(f_1fps, avg_s),
             _estimate_eta_str(f_2fps, avg_s),
@@ -6394,66 +6549,96 @@ def run_hardware_benchmark(
 
     def _add_ocr_empty_row(label: str, backend: str) -> None:
         nonlocal ocr_rows
-        dashes = ["-"] * (5 if static_profile is not None else 4)
+        dashes = ["-"] * (6 if static_profile is not None else 5)
         ocr_table.add_row(label, backend, *dashes)
         ocr_rows += 1
+
+    def _record_sweep_note(label: str, opt_w: int, sweep: dict[str, object]) -> None:
+        if not sweep:
+            return
+        pts = ", ".join(f"{k}w: {float(v):.0f}ms" for k, v in sweep.items())
+        sweep_notes.append(f"{label} -> {opt_w}w ({pts})")
+
+    cpu_sweep_cands = [w for w in (1, 2, 4, 8) if w <= max(1, os.cpu_count() or 1)]
+    gpu_sweep_cands = (1, 2, 4, 6)
 
     for name in requested:
         if name in ("v5-mobile", "v5-server"):
             if name in cached_results:
                 rec = cached_results[name]
                 avg_s = float(rec["avg_s"])
+                opt_w = int(rec.get("optimal_workers", 1))
+                label_val = str(rec.get("label", name))
                 _add_ocr_row(
-                    str(rec.get("label", name)),
+                    label_val,
                     f"{rec.get('backend', 'CPU')} (cached)",
+                    opt_w,
                     avg_s,
                 )
+                if isinstance(rec.get("worker_sweep"), dict):
+                    _record_sweep_note(label_val, opt_w, rec["worker_sweep"])
                 continue
             tier = "mobile" if name == "v5-mobile" else "server"
             backend_label = "GPU CUDA" if cuda_ok else "CPU"
             model_label = f"PP-OCRv5 {tier}" if has_v3 else f"PP-OCRv4 legacy ({tier})"
             try:
-                engine = (
-                    _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model=tier)
-                    if has_v3
-                    else _get_rapidocr(use_cuda=cuda_ok, resolved_model=tier)
-                )
-                first_entries = _parse_rapidocr_output(engine(sample_frames[0]))
-                if not captured_ocr_lines and first_entries:
-                    captured_ocr_lines.extend(
-                        str(t).strip() for _, t, _ in first_entries if str(t).strip()
+                def _make_rapid_worker(t: str = tier):
+                    eng = (
+                        _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model=t)
+                        if has_v3
+                        else _get_rapidocr(use_cuda=cuda_ok, resolved_model=t)
                     )
-                times: list[float] = []
-                for frm in sample_frames[1:3]:
-                    t0 = time.monotonic()
-                    entries = _parse_rapidocr_output(engine(frm))
-                    times.append(time.monotonic() - t0)
-                    if entries and len(captured_ocr_lines) < 48:
-                        captured_ocr_lines.extend(
-                            str(t).strip() for _, t, _ in entries if str(t).strip()
-                        )
-                avg_s = sum(times) / len(times)
+
+                    def _call(frm: np.ndarray):
+                        res = eng(frm)
+                        if len(captured_ocr_lines) < 48:
+                            entries = _parse_rapidocr_output(res)
+                            if entries:
+                                captured_ocr_lines.extend(
+                                    str(tx).strip() for _, tx, _ in entries if str(tx).strip()
+                                )
+                        return res
+
+                    return _call
+
+                cands = gpu_sweep_cands if cuda_ok else cpu_sweep_cands
+                sw = _benchmark_ocr_worker_sweep(sample_frames, _make_rapid_worker, cands)
+                opt_w = int(sw["optimal_workers"])
+                eff_s = float(sw["effective_s"])
+                single_s = float(sw["single_s"])
+                worker_sweep = dict(sw["worker_sweep"])
                 _store_cache(
                     name,
                     {
                         "label": model_label,
                         "backend": backend_label,
-                        "avg_s": round(avg_s, 6),
+                        "avg_s": round(eff_s, 6),
+                        "effective_ms_per_frame": round(eff_s * 1000.0, 1),
+                        "single_ms_per_frame": round(single_s * 1000.0, 1),
+                        "optimal_workers": opt_w,
+                        "worker_sweep": worker_sweep,
+                        "ocr_sweep_version": 2,
                     },
                 )
                 cache_dirty = True
-                _add_ocr_row(model_label, backend_label, avg_s)
+                _add_ocr_row(model_label, backend_label, opt_w, eff_s)
+                _record_sweep_note(model_label, opt_w, worker_sweep)
             except Exception as exc:
                 _add_ocr_empty_row(name, f"error: {type(exc).__name__}")
         elif name == "tesseract":
             if name in cached_results:
                 rec = cached_results[name]
                 avg_s = float(rec["avg_s"])
+                opt_w = int(rec.get("optimal_workers", 1))
+                label_val = str(rec.get("label", "tesseract"))
                 _add_ocr_row(
-                    str(rec.get("label", "tesseract")),
+                    label_val,
                     f"{rec.get('backend', 'CPU')} (cached)",
+                    opt_w,
                     avg_s,
                 )
+                if isinstance(rec.get("worker_sweep"), dict):
+                    _record_sweep_note(label_val, opt_w, rec["worker_sweep"])
                 continue
             if shutil.which("tesseract") is None:
                 _add_ocr_empty_row("tesseract", "not installed")
@@ -6461,32 +6646,45 @@ def run_hardware_benchmark(
             try:
                 t_lang = configure_tesseract()
                 model_label = f"tesseract ({t_lang})"
-                extract_ocr_lines(
-                    sample_frames[0], t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT
-                )
-                times = []
-                for frm in sample_frames[1:3]:
-                    t0 = time.monotonic()
-                    extract_ocr_lines(
-                        frm, t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT
+                os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
+                def _make_tess_worker(lang_code: str = t_lang):
+                    return lambda frm: extract_ocr_lines(
+                        frm, lang_code, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT
                     )
-                    times.append(time.monotonic() - t0)
-                avg_s = sum(times) / len(times)
+
+                sw = _benchmark_ocr_worker_sweep(
+                    sample_frames, _make_tess_worker, cpu_sweep_cands
+                )
+                opt_w = int(sw["optimal_workers"])
+                eff_s = float(sw["effective_s"])
+                single_s = float(sw["single_s"])
+                worker_sweep = dict(sw["worker_sweep"])
                 _store_cache(
                     name,
                     {
                         "label": model_label,
                         "backend": "CPU",
-                        "avg_s": round(avg_s, 6),
+                        "avg_s": round(eff_s, 6),
+                        "effective_ms_per_frame": round(eff_s * 1000.0, 1),
+                        "single_ms_per_frame": round(single_s * 1000.0, 1),
+                        "optimal_workers": opt_w,
+                        "worker_sweep": worker_sweep,
+                        "ocr_sweep_version": 2,
                     },
                 )
                 cache_dirty = True
-                _add_ocr_row(model_label, "CPU", avg_s)
+                _add_ocr_row(model_label, "CPU", opt_w, eff_s)
+                _record_sweep_note(model_label, opt_w, worker_sweep)
             except Exception as exc:
                 _add_ocr_empty_row("tesseract", f"error: {type(exc).__name__}")
 
     if ocr_rows:
         console.print(ocr_table)
+        if sweep_notes:
+            console.print(
+                f"[dim]Optimal parallel OCR workers: {' | '.join(sweep_notes)}[/dim]"
+            )
 
     if "llm-guard" in requested:
         if "llm-guard" in cached_results:
