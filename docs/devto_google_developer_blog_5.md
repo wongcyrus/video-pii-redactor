@@ -4,7 +4,7 @@ published: false
 description: "Turning a local Gemma 4 + RapidOCR redaction script into a live-streaming Google ADK multi-agent pipeline—and fixing a 98.4% WebGPU OOM crash and 33% GPU micro-batch stall."
 tags: google, adk, gemma, ai
 series: "Privacy-First Video PII Redaction"
-cover_image: https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/cover_devto_5.png
+cover_image: https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/cover_devto_5.png?v=2
 ---
 
 This is **Part 5** of our **Privacy-First Video PII Redaction** series:
