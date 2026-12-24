@@ -511,7 +511,7 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
                                 "text": json.dumps(
                                     {
                                         "has_pii": True,
-                                        "categories": ["Email Address", "PERSON", "email_address"],
+                                        "categories": ["email_address", "PERSON_NAME", "organization_name"],
                                     }
                                 )
                             }
@@ -562,7 +562,7 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
         self.assertFalse(rep.passed)
         self.assertEqual(len(rep.flagged_frames), 1)
         self.assertEqual(rep.flagged_frames[0].frame_idx, 4)
-        self.assertEqual(rep.flagged_frames[0].categories, ["email_address", "person"])
+        self.assertEqual(rep.flagged_frames[0].categories, ["email_address", "person_name"])
 
         audit = rvp.AuditReport(
             generated_at_utc="2026-12-24T00:00:00+00:00",
@@ -866,6 +866,75 @@ class TestFiltergraphTimestampPrecision(unittest.TestCase):
         self.assertTrue(bounds[0][0] <= 0.0 <= bounds[0][1])
         self.assertGreater(1 / 60.0, bounds[0][1])
         self.assertLess(bounds[1][0], bounds[1][1])
+
+
+class TestVlmVerifyCategoryConstraints(unittest.TestCase):
+    def test_schema_enum_contains_only_real_pii_categories(self) -> None:
+        enum_vals = rvp._VLM_VERIFY_SCHEMA["properties"]["categories"]["items"]["enum"]
+        self.assertEqual(
+            enum_vals,
+            ["person_name", "student_id", "email_address", "phone_number", "username"],
+        )
+        self.assertNotIn("organization_name", enum_vals)
+
+    def test_non_pii_categories_ignored_and_mixed_categories_filtered(self) -> None:
+        from types import SimpleNamespace
+
+        replies = iter(
+            [
+                {"has_pii": True, "categories": ["organization_name"]},
+                {"has_pii": True, "categories": ["organization_name", "person_name"]},
+            ]
+        )
+
+        class FakeConv:
+            def send_message(self, msg, response_format=None):
+                return {"content": [{"text": json.dumps(next(replies))}]}
+
+            def close(self):
+                pass
+
+        class FakeEngine:
+            def create_conversation(self, **kwargs):
+                return FakeConv()
+
+            def close(self):
+                pass
+
+        fake_lm = SimpleNamespace(
+            ResponseFormat=SimpleNamespace(json=lambda schema: schema),
+            SamplerConfig=lambda **kwargs: kwargs,
+            Contents=lambda items: items,
+            Content=SimpleNamespace(ImageBytes=lambda b: b, Text=lambda t: t),
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "cat.mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (160, 90))
+            for _ in range(2):
+                vw.write(np.full((90, 160, 3), 240, dtype=np.uint8))
+            vw.release()
+
+            # First frame only has organization_name -> NOT flagged; second has person_name -> flagged
+            rep = rvp.verify_video_with_local_vlm(
+                video_path=clip,
+                mode=rvp.VlmVerifyMode.ALL,
+                engine_factory=lambda: (FakeEngine(), "litert-lm (gpu/gpu)", fake_lm),
+            )
+        self.assertEqual(rep.frames_checked, 2)
+        self.assertFalse(rep.passed)
+        self.assertEqual(len(rep.flagged_frames), 1)
+        self.assertEqual(rep.flagged_frames[0].frame_idx, 1)
+        self.assertEqual(rep.flagged_frames[0].categories, ["person_name"])
+
+        # Pure organization_name reply parses as clean
+        self.assertEqual(
+            rvp._parse_vlm_reply(
+                {"content": [{"text": '{"has_pii": true, "categories": ["organization_name"]}'}]}
+            ),
+            (False, []),
+        )
 
 
 if __name__ == "__main__":

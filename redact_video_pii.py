@@ -3255,11 +3255,22 @@ def render_redacted_video(
 # Local Multimodal VLM Visual Verifier (--vlm-verify) & Hardware Benchmark (--benchmark)
 # ---------------------------------------------------------------------------
 
+_VLM_VERIFY_ALLOWED_CATEGORIES = (
+    "person_name",
+    "student_id",
+    "email_address",
+    "phone_number",
+    "username",
+)
+_VLM_VERIFY_ALLOWED_CATEGORY_SET = frozenset(_VLM_VERIFY_ALLOWED_CATEGORIES)
 _VLM_VERIFY_SCHEMA = {
     "type": "object",
     "properties": {
         "has_pii": {"type": "boolean"},
-        "categories": {"type": "array", "items": {"type": "string"}},
+        "categories": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(_VLM_VERIFY_ALLOWED_CATEGORIES)},
+        },
     },
     "required": ["has_pii", "categories"],
 }
@@ -3270,6 +3281,8 @@ _VLM_VERIFY_SYSTEM = (
     "addresses, phone numbers, or personal account usernames. "
     "Do NOT flag solid dark redaction bars, generic website/public URLs, course or "
     "module codes, institution/company names, logos, menus, dates, or UI labels. "
+    "Only use categories from [person_name, student_id, email_address, phone_number, username]; "
+    "if none of these are clearly visible, return has_pii=false and categories=[]. "
     "Answer strictly with JSON matching the schema; never copy raw PII strings."
 )
 _VLM_CONV_RESET_FRAMES = 12
@@ -3437,12 +3450,12 @@ def _parse_vlm_reply(message: object) -> tuple[bool, list[str]]:
     raw_cats = data.get("categories") or []
     cats = sorted(
         {
-            re.sub(r"[^a-z0-9_]+", "_", str(c).strip().lower()).strip("_")[:24]
+            str(c).strip().lower()
             for c in raw_cats
-            if str(c).strip()
+            if str(c).strip().lower() in _VLM_VERIFY_ALLOWED_CATEGORY_SET
         }
     )
-    return has_pii, [c for c in cats if c]
+    return (has_pii and bool(cats)), cats
 
 
 def verify_video_with_local_vlm(
@@ -3544,7 +3557,7 @@ def verify_video_with_local_vlm(
                             reply = conv.send_message(prompt_msg, response_format=response_format)
                             conv_uses += 1
                             has_pii, cats = _parse_vlm_reply(reply)
-                            if has_pii:
+                            if has_pii and cats:
                                 flagged.append(
                                     VlmFlaggedFrame(
                                         frame_idx=f_idx,
