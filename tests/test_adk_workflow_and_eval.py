@@ -497,6 +497,106 @@ class TestAdkMultiAgentWorkflowAndEval(unittest.TestCase):
         self.assertGreaterEqual(sum("Audio chunk " in t for t in audio_texts), 4)
         self.assertGreaterEqual(sum("VLM frame " in t for t in vlm_texts), 5)
 
+    def test_adk_parallel_settings_workers_no_gpu_and_sequential_gating(self) -> None:
+        import asyncio
+        from google.adk.runners import InMemoryRunner
+        from google.genai import types as genai_types
+        from adk_redactor.agent import _parse_adk_chat_command, root_agent
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "seq_gate.mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (160, 90))
+            for _ in range(3):
+                vw.write(np.zeros((90, 160, 3), dtype=np.uint8))
+            vw.release()
+
+            # 1. Verify chat parser handles --workers, --no-gpu, --no-parallel-audio
+            parsed = _parse_adk_chat_command(
+                f'"{clip}" --workers 4 --no-gpu --no-parallel-audio --redact-audio'
+            )
+            self.assertIsNotNone(parsed)
+            self.assertEqual(parsed["workers"], 4)
+            self.assertFalse(parsed["use_gpu"])
+            self.assertFalse(parsed["parallel_audio"])
+            self.assertTrue(parsed["redact_audio"])
+
+            # 2. Verify sequential gating: AudioPiiAgent waits until VideoOcrGuardAgent finishes
+            timestamps: dict[str, float] = {}
+
+            def _fake_ocr(*args, **kwargs):
+                time.sleep(0.08)
+                timestamps["video_finished_at"] = time.perf_counter()
+                meta = rvp.VideoMetadata(
+                    input_file=str(clip),
+                    output_file="",
+                    width=160,
+                    height=90,
+                    fps=10.0,
+                    duration_sec=0.3,
+                    total_frames=3,
+                    sampled_frames=3,
+                )
+                return [], {}, meta
+
+            def _fake_audio(*args, **kwargs):
+                timestamps["audio_started_at"] = time.perf_counter()
+                return rvp.AudioRedactionReport(
+                    model="gemma-4-E2B-it",
+                    runtime="litert-lm (cpu/cpu)",
+                    mode="mute",
+                    chunks_checked=0,
+                    total_audio_sec=0.3,
+                    flagged_segments=[],
+                )
+
+            def _fake_render(*args, **kwargs):
+                kwargs["output_video"].write_bytes(b"mp4")
+
+            async def _run_gated(prompt: str):
+                runner = InMemoryRunner(agent=root_agent, app_name="seq_gate_test")
+                session = await runner.session_service.create_session(
+                    app_name=runner.app_name, user_id="local"
+                )
+                texts: list[str] = []
+                try:
+                    async for ev in runner.run_async(
+                        user_id="local",
+                        session_id=session.id,
+                        new_message=genai_types.Content(
+                            role="user", parts=[genai_types.Part(text=prompt)]
+                        ),
+                    ):
+                        if ev.content and ev.content.parts:
+                            texts.append("".join(p.text or "" for p in ev.content.parts))
+                    return texts
+                finally:
+                    await runner.session_service.delete_session(
+                        app_name=runner.app_name, user_id="local", session_id=session.id
+                    )
+
+            with (
+                patch.object(rvp, "build_analyzer", return_value=(None, [])),
+                patch.object(rvp, "process_video_frames_parallel", side_effect=_fake_ocr),
+                patch.object(rvp, "detect_audio_pii_with_gemma", side_effect=_fake_audio),
+                patch.object(rvp, "render_redacted_video", side_effect=_fake_render),
+                patch.object(rvp, "check_ffmpeg_available", return_value="ffmpeg"),
+                patch.object(rvp, "_lookup_parallel_supported", return_value=False),
+            ):
+                texts = asyncio.run(
+                    _run_gated(f'"{clip}" --workers 4 --no-gpu --redact-audio')
+                )
+
+            self.assertIn("video_finished_at", timestamps)
+            self.assertIn("audio_started_at", timestamps)
+            self.assertGreaterEqual(
+                timestamps["audio_started_at"], timestamps["video_finished_at"]
+            )
+            self.assertTrue(
+                any("sequentially after Video OCR" in t for t in texts),
+                f"Expected sequential gating message in {texts}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

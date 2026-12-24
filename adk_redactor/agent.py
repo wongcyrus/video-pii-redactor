@@ -20,11 +20,14 @@ _USAGE_GUIDE = (
     "Examples:\n"
     '  "path/to/recording.mp4" --ocr-model mobile --sample-fps 2.0\n'
     '  "path/to/recording.mp4" --ocr-model server --no-sample --static-mode tile --llm-guard --redact-audio --self-heal\n'
-    "Supported flags: --ocr-model, --ocr-engine, --sample/--no-sample, --sample-fps, "
+    "Supported flags: --ocr-model, --ocr-engine, --workers, --gpu/--no-gpu, --sample/--no-sample, --sample-fps, "
     "--static-mode, --llm-guard, --redact-audio, --audio-redact-mode, --no-parallel-audio, "
     "--vlm-verify, --vlm-verify-mode, --vlm-verify-fps, --self-heal, --self-heal-max-iters, "
     "--redact-faces, --no-redact-qr, --mute-audio, --no-person, --cq, --trace"
 )
+
+# Runtime-only async gating events (never placed inside JSON session.state)
+_VIDEO_DONE_EVENTS: dict[str, asyncio.Event] = {}
 
 
 def refine_flagged_frames_tool(
@@ -83,6 +86,8 @@ def _parse_adk_chat_command(raw_text: str) -> Optional[dict[str, Any]]:
         "input_video": str(video_path),
         "ocr_model": "auto",
         "ocr_engine": "rapidocr",
+        "workers": 0,
+        "use_gpu": True,
         "no_sample": True,
         "sample_fps": 2.0,
         "static_mode": "tile",
@@ -118,6 +123,15 @@ def _parse_adk_chat_command(raw_text: str) -> Optional[dict[str, Any]]:
         elif tok == "--ocr-engine" and nxt:
             cfg["ocr_engine"] = nxt.lower()
             i += 2
+        elif tok == "--workers" and nxt:
+            cfg["workers"] = max(0, min(16, int(nxt)))
+            i += 2
+        elif tok == "--gpu":
+            cfg["use_gpu"] = True
+            i += 1
+        elif tok == "--no-gpu":
+            cfg["use_gpu"] = False
+            i += 1
         elif tok == "--sample":
             cfg["no_sample"] = False
             i += 1
@@ -281,12 +295,45 @@ class IntakeConfigAgent(BaseAgent):
             )
             return
 
+        import shutil
         import redact_video_pii as rvp
 
         video_path = Path(cfg["input_video"])
         total_frames, fps, duration_sec, width, height = await asyncio.to_thread(
             rvp._read_video_header, video_path
         )
+        use_gpu = bool(cfg.get("use_gpu", True)) and shutil.which("nvidia-smi") is not None
+        cached_workers = (
+            await asyncio.to_thread(
+                rvp._lookup_optimal_ocr_workers,
+                rvp.OcrEngine(cfg["ocr_engine"]),
+                rvp.OcrModel(cfg["ocr_model"]),
+                use_gpu,
+                width,
+                height,
+            )
+            if int(cfg.get("workers", 0)) == 0
+            else None
+        )
+        cached_parallel_ok = await asyncio.to_thread(
+            rvp._lookup_parallel_supported,
+            use_gpu,
+            width,
+            height,
+            rvp.LLM_GUARD_DEFAULT_MODEL,
+        )
+        effective_parallel_audio = bool(cfg.get("parallel_audio", True)) and (
+            cached_parallel_ok is not False
+        )
+        cfg["effective_parallel_audio"] = effective_parallel_audio
+        resolved_workers = int(cfg.get("workers", 0)) or cached_workers or 0
+        workers_note = (
+            f"{cfg['workers']} (explicit)"
+            if int(cfg.get("workers", 0)) > 0
+            else (f"{cached_workers} (cached benchmark)" if cached_workers else "auto")
+        )
+        _VIDEO_DONE_EVENTS[ctx.session.id] = asyncio.Event()
+
         header = {
             "filename": video_path.name,
             "width": width,
@@ -295,14 +342,22 @@ class IntakeConfigAgent(BaseAgent):
             "total_frames": total_frames,
             "duration_sec": round(duration_sec, 2),
         }
-        delta = {"pipeline_abort": False, "config": cfg, "video_header": header}
+        delta = {
+            "pipeline_abort": False,
+            "config": cfg,
+            "video_header": header,
+            "resolved_workers": resolved_workers,
+        }
         ctx.session.state.update(delta)
         summary = (
             f"Loaded {video_path.name} ({width}x{height}, {duration_sec:.2f}s, "
             f"{total_frames:,} frames @ {fps:.2f} fps) | "
-            f"ocr={cfg['ocr_model']} | static_mode={cfg['static_mode']} | "
-            f"llm_guard={cfg['llm_guard']} | redact_audio={cfg['redact_audio']} | "
-            f"vlm_verify={cfg['vlm_verify']} | self_heal={cfg['self_heal']}"
+            f"ocr={cfg['ocr_model']} | gpu={'ON' if use_gpu else 'OFF'} | "
+            f"workers={workers_note} | "
+            f"parallel_audio={'ON' if effective_parallel_audio else 'OFF (sequential)'} | "
+            f"static_mode={cfg['static_mode']} | llm_guard={cfg['llm_guard']} | "
+            f"redact_audio={cfg['redact_audio']} | vlm_verify={cfg['vlm_verify']} | "
+            f"self_heal={cfg['self_heal']}"
         )
         yield Event(
             author=self.name,
@@ -323,7 +378,13 @@ class VideoOcrGuardAgent(BaseAgent):
         self._hook = hook
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        def _signal_video_done() -> None:
+            ev = _VIDEO_DONE_EVENTS.get(ctx.session.id)
+            if ev is not None:
+                ev.set()
+
         if ctx.session.state.get("pipeline_abort"):
+            _signal_video_done()
             return
 
         holder: dict[str, Any] = {}
@@ -336,119 +397,122 @@ class VideoOcrGuardAgent(BaseAgent):
             )
             return text, {"ocr_progress": dict(p)}
 
-        if self._hook is not None:
-            async for ev in _run_with_live_events(
-                lambda on_prog: _invoke_hook_with_progress(self._hook, (), on_prog),
-                self.name,
-                _fmt,
-                holder,
-            ):
+        try:
+            if self._hook is not None:
+                async for ev in _run_with_live_events(
+                    lambda on_prog: _invoke_hook_with_progress(self._hook, (), on_prog),
+                    self.name,
+                    _fmt,
+                    holder,
+                ):
+                    yield ev
+                state_delta = dict(holder.get("value") or {})
+                ctx.session.state.update(state_delta)
+                yield Event(
+                    author=self.name,
+                    actions=EventActions(state_delta=state_delta),
+                    content=genai_types.Content(
+                        role="model",
+                        parts=[genai_types.Part(text="Video OCR + Presidio + Guard scan completed.")],
+                    ),
+                )
+                return
+
+            cfg = ctx.session.state.get("config")
+            if not cfg:
+                return
+
+            def _real_ocr(on_progress: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                import shutil
+                import redact_video_pii as rvp
+
+                video_path = Path(cfg["input_video"])
+                ocr_engine = rvp.OcrEngine(cfg["ocr_engine"])
+                ocr_model = rvp.OcrModel(cfg["ocr_model"])
+                static_mode = rvp.StaticMode(cfg["static_mode"])
+                use_gpu = bool(cfg.get("use_gpu", True)) and shutil.which("nvidia-smi") is not None
+                if ocr_engine == rvp.OcrEngine.TESSERACT:
+                    ocr_lang = rvp.configure_tesseract()
+                    rapidocr_cuda = False
+                    ocr_scale = 2.0
+                else:
+                    ocr_lang = "ch+en"
+                    rapidocr_cuda = rvp.probe_rapidocr_cuda(ocr_model=ocr_model) if use_gpu else False
+                    ocr_scale = 1.0
+
+                analyzer, target_entities = rvp.build_analyzer(
+                    custom_terms=[], include_person=not cfg["no_person"]
+                )
+                guard = None
+                try:
+                    if cfg["llm_guard"]:
+                        guard = rvp.LlmPiiGuard(
+                            model=rvp.LLM_GUARD_DEFAULT_MODEL, try_gpu=use_gpu
+                        )
+                    raw_segments, entity_counts, metadata = rvp.process_video_frames_parallel(
+                        video_path=video_path,
+                        analyzer=analyzer,
+                        entities=target_entities,
+                        ocr_lang=ocr_lang,
+                        padding_px=int(cfg["padding"]),
+                        min_score=float(cfg["min_score"]),
+                        sample_fps=float(cfg["sample_fps"]),
+                        scene_threshold=float(cfg["scene_threshold"]),
+                        no_sample=bool(cfg["no_sample"]),
+                        workers=int(cfg.get("workers", 0)),
+                        preview_frames=False,
+                        preview_dir=Path("./debug_redactions"),
+                        checkpoint_path=None,
+                        resume=False,
+                        ocr_scale=ocr_scale,
+                        ocr_engine=ocr_engine,
+                        use_cuda=rapidocr_cuda,
+                        llm_guard=guard,
+                        static_refresh_frames=int(cfg["static_refresh_frames"]),
+                        static_mode=static_mode,
+                        ocr_model=ocr_model,
+                        redact_qr=bool(cfg["redact_qr"]),
+                        redact_faces=bool(cfg["redact_faces"]),
+                        on_progress=on_progress,
+                    )
+                    min_dur = (2.5 / max(metadata.fps, 1.0)) if cfg["no_sample"] else 0.0
+                    pre_drop = rvp.merge_redaction_intervals(raw_segments, min_duration_sec=0.0)
+                    merged_segments = (
+                        rvp._drop_isolated_flicker(pre_drop, min_dur, 0.10)
+                        if min_dur > 0.0
+                        else pre_drop
+                    )
+                    return {
+                        "merged_segments": merged_segments,
+                        "entity_summary": dict(sorted(entity_counts.items())),
+                        "metadata": metadata,
+                        "ocr_lang": ocr_lang,
+                        "use_cuda": rapidocr_cuda,
+                        "llm_guard_summary": guard.summary() if guard is not None else None,
+                    }
+                finally:
+                    if guard is not None:
+                        guard.close()
+
+            async for ev in _run_with_live_events(_real_ocr, self.name, _fmt, holder):
                 yield ev
+
             state_delta = dict(holder.get("value") or {})
             ctx.session.state.update(state_delta)
+            segs = state_delta.get("merged_segments") or []
+            summary_text = (
+                f"Video OCR complete: {len(segs)} merged redaction segment(s) | "
+                f"entities={state_delta.get('entity_summary', {})}"
+            )
             yield Event(
                 author=self.name,
                 actions=EventActions(state_delta=state_delta),
                 content=genai_types.Content(
-                    role="model",
-                    parts=[genai_types.Part(text="Video OCR + Presidio + Guard scan completed.")],
+                    role="model", parts=[genai_types.Part(text=summary_text)]
                 ),
             )
-            return
-
-        cfg = ctx.session.state.get("config")
-        if not cfg:
-            return
-
-        def _real_ocr(on_progress: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-            import shutil
-            import redact_video_pii as rvp
-
-            video_path = Path(cfg["input_video"])
-            ocr_engine = rvp.OcrEngine(cfg["ocr_engine"])
-            ocr_model = rvp.OcrModel(cfg["ocr_model"])
-            static_mode = rvp.StaticMode(cfg["static_mode"])
-            use_gpu = shutil.which("nvidia-smi") is not None
-            if ocr_engine == rvp.OcrEngine.TESSERACT:
-                ocr_lang = rvp.configure_tesseract()
-                rapidocr_cuda = False
-                ocr_scale = 2.0
-            else:
-                ocr_lang = "ch+en"
-                rapidocr_cuda = rvp.probe_rapidocr_cuda(ocr_model=ocr_model) if use_gpu else False
-                ocr_scale = 1.0
-
-            analyzer, target_entities = rvp.build_analyzer(
-                custom_terms=[], include_person=not cfg["no_person"]
-            )
-            guard = None
-            try:
-                if cfg["llm_guard"]:
-                    guard = rvp.LlmPiiGuard(
-                        model=rvp.LLM_GUARD_DEFAULT_MODEL, try_gpu=use_gpu
-                    )
-                raw_segments, entity_counts, metadata = rvp.process_video_frames_parallel(
-                    video_path=video_path,
-                    analyzer=analyzer,
-                    entities=target_entities,
-                    ocr_lang=ocr_lang,
-                    padding_px=int(cfg["padding"]),
-                    min_score=float(cfg["min_score"]),
-                    sample_fps=float(cfg["sample_fps"]),
-                    scene_threshold=float(cfg["scene_threshold"]),
-                    no_sample=bool(cfg["no_sample"]),
-                    workers=0,
-                    preview_frames=False,
-                    preview_dir=Path("./debug_redactions"),
-                    checkpoint_path=None,
-                    resume=False,
-                    ocr_scale=ocr_scale,
-                    ocr_engine=ocr_engine,
-                    use_cuda=rapidocr_cuda,
-                    llm_guard=guard,
-                    static_refresh_frames=int(cfg["static_refresh_frames"]),
-                    static_mode=static_mode,
-                    ocr_model=ocr_model,
-                    redact_qr=bool(cfg["redact_qr"]),
-                    redact_faces=bool(cfg["redact_faces"]),
-                    on_progress=on_progress,
-                )
-                min_dur = (2.5 / max(metadata.fps, 1.0)) if cfg["no_sample"] else 0.0
-                pre_drop = rvp.merge_redaction_intervals(raw_segments, min_duration_sec=0.0)
-                merged_segments = (
-                    rvp._drop_isolated_flicker(pre_drop, min_dur, 0.10)
-                    if min_dur > 0.0
-                    else pre_drop
-                )
-                return {
-                    "merged_segments": merged_segments,
-                    "entity_summary": dict(sorted(entity_counts.items())),
-                    "metadata": metadata,
-                    "ocr_lang": ocr_lang,
-                    "use_cuda": rapidocr_cuda,
-                    "llm_guard_summary": guard.summary() if guard is not None else None,
-                }
-            finally:
-                if guard is not None:
-                    guard.close()
-
-        async for ev in _run_with_live_events(_real_ocr, self.name, _fmt, holder):
-            yield ev
-
-        state_delta = dict(holder.get("value") or {})
-        ctx.session.state.update(state_delta)
-        segs = state_delta.get("merged_segments") or []
-        summary_text = (
-            f"Video OCR complete: {len(segs)} merged redaction segment(s) | "
-            f"entities={state_delta.get('entity_summary', {})}"
-        )
-        yield Event(
-            author=self.name,
-            actions=EventActions(state_delta=state_delta),
-            content=genai_types.Content(
-                role="model", parts=[genai_types.Part(text=summary_text)]
-            ),
-        )
+        finally:
+            _signal_video_done()
 
 
 class AudioPiiAgent(BaseAgent):
@@ -501,54 +565,73 @@ class AudioPiiAgent(BaseAgent):
             )
             return
 
-        cfg = ctx.session.state.get("config")
-        if not cfg or not cfg.get("redact_audio") or cfg.get("mute_audio"):
+        try:
+            cfg = ctx.session.state.get("config")
+            if not cfg or not cfg.get("redact_audio") or cfg.get("mute_audio"):
+                yield Event(
+                    author=self.name,
+                    content=genai_types.Content(
+                        role="model",
+                        parts=[
+                            genai_types.Part(
+                                text="Audio PII scan skipped (pass --redact-audio to enable)."
+                            )
+                        ],
+                    ),
+                )
+                return
+
+            if not cfg.get("effective_parallel_audio", True):
+                gate = _VIDEO_DONE_EVENTS.get(ctx.session.id)
+                if gate is not None and not gate.is_set():
+                    yield Event(
+                        author=self.name,
+                        content=genai_types.Content(
+                            role="model",
+                            parts=[
+                                genai_types.Part(
+                                    text="Audio PII queued sequentially after Video OCR (--no-parallel-audio / benchmark verdict)."
+                                )
+                            ],
+                        ),
+                    )
+                    await gate.wait()
+
+            def _real_audio(on_progress: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+                import shutil
+                import redact_video_pii as rvp
+
+                ff_exe = rvp.check_ffmpeg_available()
+                try_gpu = bool(cfg.get("use_gpu", True)) and shutil.which("nvidia-smi") is not None
+                rep = rvp.detect_audio_pii_with_gemma(
+                    video_path=Path(cfg["input_video"]),
+                    ffmpeg_exe=ff_exe,
+                    model=rvp.LLM_GUARD_DEFAULT_MODEL,
+                    try_gpu=try_gpu,
+                    mode=rvp.AudioRedactMode(cfg["audio_redact_mode"]),
+                    on_progress=on_progress,
+                )
+                return {"audio_report": rep}
+
+            async for ev in _run_with_live_events(_real_audio, self.name, _fmt, holder):
+                yield ev
+
+            state_delta = dict(holder.get("value") or {})
+            ctx.session.state.update(state_delta)
+            ar = state_delta.get("audio_report")
+            msg = (
+                f"Audio PII complete: {len(ar.flagged_segments)} flagged segment(s) "
+                f"across {ar.chunks_checked} chunk(s) ({ar.runtime})"
+                if ar is not None
+                else "Audio PII scan complete."
+            )
             yield Event(
                 author=self.name,
-                content=genai_types.Content(
-                    role="model",
-                    parts=[
-                        genai_types.Part(
-                            text="Audio PII scan skipped (pass --redact-audio to enable)."
-                        )
-                    ],
-                ),
+                actions=EventActions(state_delta=state_delta),
+                content=genai_types.Content(role="model", parts=[genai_types.Part(text=msg)]),
             )
-            return
-
-        def _real_audio(on_progress: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
-            import shutil
-            import redact_video_pii as rvp
-
-            ff_exe = rvp.check_ffmpeg_available()
-            try_gpu = shutil.which("nvidia-smi") is not None
-            rep = rvp.detect_audio_pii_with_gemma(
-                video_path=Path(cfg["input_video"]),
-                ffmpeg_exe=ff_exe,
-                model=rvp.LLM_GUARD_DEFAULT_MODEL,
-                try_gpu=try_gpu,
-                mode=rvp.AudioRedactMode(cfg["audio_redact_mode"]),
-                on_progress=on_progress,
-            )
-            return {"audio_report": rep}
-
-        async for ev in _run_with_live_events(_real_audio, self.name, _fmt, holder):
-            yield ev
-
-        state_delta = dict(holder.get("value") or {})
-        ctx.session.state.update(state_delta)
-        ar = state_delta.get("audio_report")
-        msg = (
-            f"Audio PII complete: {len(ar.flagged_segments)} flagged segment(s) "
-            f"across {ar.chunks_checked} chunk(s) ({ar.runtime})"
-            if ar is not None
-            else "Audio PII scan complete."
-        )
-        yield Event(
-            author=self.name,
-            actions=EventActions(state_delta=state_delta),
-            content=genai_types.Content(role="model", parts=[genai_types.Part(text=msg)]),
-        )
+        finally:
+            _VIDEO_DONE_EVENTS.pop(ctx.session.id, None)
 
 
 class FfmpegRenderAgent(BaseAgent):
@@ -611,7 +694,7 @@ class FfmpegRenderAgent(BaseAgent):
             output_video = input_video.with_name(f"{input_video.stem}_redacted.mp4")
             report_path = input_video.with_name(f"{input_video.stem}_redaction_report.json")
             ff_exe = rvp.check_ffmpeg_available()
-            encoder = rvp.select_video_encoder(ff_exe)
+            encoder = rvp.select_video_encoder(ff_exe) if bool(cfg.get("use_gpu", True)) else "libx264"
             rvp.render_redacted_video(
                 ffmpeg_exe=ff_exe,
                 input_video=input_video,
@@ -767,7 +850,7 @@ class VlmQaAgent(BaseAgent):
             import shutil
             import redact_video_pii as rvp
 
-            try_gpu = shutil.which("nvidia-smi") is not None
+            try_gpu = bool(cfg.get("use_gpu", True)) and shutil.which("nvidia-smi") is not None
             rep = rvp.verify_video_with_local_vlm(
                 video_path=Path(output_video),
                 model=rvp.LLM_GUARD_DEFAULT_MODEL,
