@@ -94,14 +94,17 @@ Before running redaction, verify and ensure every required dependency is install
 
 Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run data, never decode the whole video during `--benchmark`, and never ask for VLM verification sampling before `<name>_redacted.mp4` exists.
 
+> **Strict Benchmark-Before-Pick Rule:** Every selectable local model must be offered in Step 1's benchmark step, and **any model NOT benchmarked in Step 2 (or that failed/was skipped during Step 2) MUST NOT be offered for selection in Step 3** — unless the user explicitly chose **"Skip benchmark"** in Step 1.
+
 ### Phase 1 — OCR & Guard Benchmark & Redaction (on `<input_video.mp4>`)
 
 1. **Ask User to Pick Phase 1 Candidate Models to Benchmark** (skip to Step 3 if the user already specified exact flags):
-   Use `ask_question` to let the user choose which Phase 1 candidates to test on their hardware (multi-select, plus **"Skip benchmark"** if they already know their preferred model):
+   Use `ask_question` to let the user choose which Phase 1 candidates to test on their hardware (multi-select, plus **"Skip benchmark"** if they already know their preferred model). **Only models selected here and successfully benchmarked in Step 2 will be offered in Step 3** (unless **"Skip benchmark"** is chosen):
    - **`PP-OCRv5 mobile`** (`v5-mobile`): ~20 MB ONNX, fast, unified EN + 繁/簡中.
    - **`PP-OCRv5 server`** (`v5-server`): ~165 MB ONNX, highest dense-UI / table accuracy.
    - **`Tesseract`** (`tesseract`): CPU `eng + chi_tra` fallback (`2.0×` upscale).
    - **`Gemma 4 E2B text guard`** (`llm-guard`, `--llm-guard`): ~2.6 GB LiteRT-LM (Python 3.11–3.12, auto GPU/CPU), in-process second-pass OCR text check — measures init time, `ms/batch` (16 lines), `ms/unique line`, and unique-line ETAs.
+   - **Skip benchmark**: Proceed directly to Step 3 without local benchmark numbers (explicit exception allowing Step 3 to list all installed models).
 
 2. **Run Instant 3-Frame Seek Benchmark** (unless the user skipped benchmarking):
    Reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) — **zero full-video scan**, zero raw PII logged, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
@@ -111,12 +114,12 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    *(Omitting `--benchmark-models` defaults to `"v5-mobile,v5-server,llm-guard"` and gracefully skips `llm-guard` if `google-adk`/`litert-lm`/the model is not installed.)*
    Present the measured `ms/frame` and honest OCR ETA columns (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames worst-case`), plus the **Local Gemma 4 Text Guard** ETA table (`init time`, `ms/batch`, `ms/unique line`, and `50 / 150 / 500 / 1,000` unique-line ETAs) if `llm-guard` was benchmarked.
 
-3. **Ask User to Pick Final OCR Model, Sampling & Redaction Flags**:
+3. **Ask User to Pick Final OCR Model, Sampling & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
    Use `ask_question` to confirm:
-   - **OCR Model:** `PP-OCRv5 server` / `PP-OCRv5 mobile` / `Tesseract` (guided by the local benchmark ETAs).
+   - **OCR Model:** Offer **ONLY** the OCR models that were selected in Step 1 and succeeded in Step 2, each labeled with its measured `ms/frame` and ETAs. Do **NOT** list unbenchmarked or failed OCR models as selectable choices.
    - **OCR Sampling:** `--no-sample` *(all non-static frames, recommended)* vs `--sample --sample-fps <rate>` *(faster keyframe sampling; risks brief leaks during rapid transitions)*.
    - **Redaction Flags (multi-select):**
-     - `--llm-guard`: In-process Gemma 4 E2B OCR text guard via Google ADK + LiteRT-LM (~2.6 GB one-time import, Python 3.11–3.12, auto GPU/CPU; adds `LLM_PII` boxes, never removes detections; optional `--llm-guard-model` and `--llm-guard-prompt`).
+     - `--llm-guard`: Offer **ONLY** if `llm-guard` was selected in Step 1 and succeeded in Step 2 (include its measured init time, `ms/batch`, `ms/unique line`, and unique-line ETAs; adds `LLM_PII` boxes, never removes detections; optional `--llm-guard-model` and `--llm-guard-prompt`). **If `llm-guard` was not benchmarked or failed/was skipped in Step 2, omit `--llm-guard` from Step 3's options.**
      - `--no-person`: Disable English spaCy `PERSON` NER to cut UI/prose false positives.
      - `--cq 26`: Smaller output video under the 100 MB Gemini `read_file` limit (default `20`).
      - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
@@ -124,7 +127,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
      - `--preview-frames`: Save annotated debug PNGs to `./debug_redactions/`.
 
-   > **Benchmark Guard Rail:** If the user enables `--llm-guard` in Step 3 without having benchmarked `llm-guard` in Step 2, run `python redact_video_pii.py "<input_video.mp4>" --benchmark --benchmark-models "llm-guard"` first, show them the measured ETA table, and confirm before launching Step 4. Never start a Gemma 4 guard run without showing its local benchmark & time estimate first.
+   *(Exception: only if the user explicitly chose **"Skip benchmark"** in Step 1 may Step 3 list all installed OCR models and `--llm-guard` without local benchmark numbers.)*
 
    Keep these defaults unless the user asks to change them: `--gpu` (auto CUDA/NVENC with CPU fallback; `--no-gpu` forces CPU), `--workers 0` (auto-tune), and `--resume` (automatic checkpoint resume). For `--llm-guard-prompt`, copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists following the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol).
 
@@ -151,12 +154,12 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - **Done (Automated Only)** *(skip visual QA)*
 
 6. **Run Local Gemma 4 Vision Verification** *(if **Local Gemma 4 Vision** or **Both**)*:
-   - First run the instant 3-frame VLM seek benchmark directly on `<name>_redacted.mp4` (zero full-video scan):
+   - **Always** run the instant 3-frame VLM seek benchmark directly on `<name>_redacted.mp4` first (zero full-video scan):
      ```powershell
      python redact_video_pii.py "<name>_redacted.mp4" --benchmark --benchmark-models "vlm"
      ```
-     Show the measured `ms/frame` and ETAs (`Reused conv` vs `Fresh conv` across `0.5 FPS`, `1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames`; note `keyframes` depends on scene transitions).
-   - Use `ask_question` to pick the **VLM sampling mode**:
+     If the `vlm` benchmark fails or is unavailable, **do NOT offer VLM sampling modes (`keyframes` / `sample` / `non-static` / `all`)** — report the reason and fall back cleanly to **Cloud Gemini `read_file`** or **Done**.
+   - Only after the `vlm` benchmark succeeds, show the measured `ms/frame` and ETAs (`Reused conv` vs `Fresh conv` across `0.5 FPS`, `1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames`; note `keyframes` depends on scene transitions), then use `ask_question` to pick the **VLM sampling mode**:
      - `keyframes` *(fastest — scene changes only)*
      - `sample` *(`--vlm-verify-fps 0.5 / 1.0 / 2.0`)*
      - `non-static` *(all changed frames)*
