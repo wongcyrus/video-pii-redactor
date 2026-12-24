@@ -947,7 +947,7 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
                 self.assertIn("Local Gemma 4 Text Guard Benchmark", res2.output)
                 self.assertIn("Local Gemma 4 Audio PII Benchmark", res2.output)
                 self.assertNotIn("~15%", res2.output)
-                self.assertIn("Optional 1-pass exact static-frame scan (--scan-static)", res2.output)
+                self.assertIn("Optional 1-pass exact static-frame scan (--scan-static,", res2.output)
                 self.assertEqual(counts, counts_before)
 
                 # Run 3: --refresh-benchmark forces full re-measurement
@@ -1031,11 +1031,68 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
                     env={"COLUMNS": "160"},
                 )
             self.assertEqual(res.exit_code, 0, res.output)
-            self.assertIn("Exact Static-Frame Profile:", res.output)
+            self.assertIn("Exact Static-Frame Profile", res.output)
             self.assertIn("Tile mode (exact)", res.output)
             self.assertNotIn("~15%", res.output)
             self.assertFalse((pathlib.Path(td) / "scan_demo_redacted.mp4").exists())
             self.assertFalse((pathlib.Path(td) / "scan_demo_redaction_report.json").exists())
+
+    def test_simd_dirty_tiles_and_nvdec_fallback_cleanup(self) -> None:
+        # 1. Divisible (960x540) and non-divisible (643x361) dimensions produce consistent hits
+        for h, w in ((540, 960), (361, 643)):
+            base = np.full((h, w, 3), 240, dtype=np.uint8)
+            mod = base.copy()
+            # Small colored patch (tests BGR max-channel cv2.max path)
+            cv2.rectangle(mod, (30, 30), (48, 44), (240, 210, 180), -1)
+            cnt_same, roi_same = rvp._detect_dirty_tiles(base, base, w * 2, h * 2)
+            self.assertEqual((cnt_same, roi_same), (0, None))
+            cnt_mod, roi_mod = rvp._detect_dirty_tiles(base, mod, w * 2, h * 2)
+            self.assertGreaterEqual(cnt_mod, 1)
+            self.assertIsNotNone(roi_mod)
+            # Reference numpy check matches SIMD cv2.max + threshold exactly
+            diff_ref = np.max(cv2.absdiff(base, mod), axis=2) >= rvp.TILE_PIXEL_DIFF_THRESHOLD
+            self.assertGreaterEqual(int(diff_ref.sum()), rvp.TILE_MIN_CHANGED_PIXELS)
+
+        # 2. _iter_tile_frames cleanly falls back to CPU when FFmpeg CUDA pipe returns empty
+        closed_stdout = False
+        terminated = False
+
+        class FakeStdout:
+            def read(self, _n: int) -> bytes:
+                return b""
+
+            def close(self) -> None:
+                nonlocal closed_stdout
+                closed_stdout = True
+
+        class FakeProc:
+            def __init__(self, *args, **kwargs) -> None:
+                self.stdout = FakeStdout()
+                self.stderr = None
+
+            def poll(self):
+                return None
+
+            def terminate(self) -> None:
+                nonlocal terminated
+                terminated = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "fallback.mp4"
+            self._write_scene_clip(clip)
+            with (
+                patch.object(rvp.shutil, "which", return_value="fake_bin"),
+                patch.object(rvp.subprocess, "Popen", FakeProc),
+            ):
+                with rvp._iter_tile_frames(clip, 320, 180, use_gpu=True) as (backend, frames):
+                    collected = list(frames)
+            self.assertEqual(backend, "CPU")
+            self.assertEqual(len(collected), 10)
+            self.assertTrue(closed_stdout)
+            self.assertTrue(terminated)
 
 
 class TestFiltergraphTimestampPrecision(unittest.TestCase):

@@ -535,40 +535,58 @@ def _detect_dirty_tiles(
       - padded (rx1, ry1, rx2, ry2) union of dirty tiles in full-frame coordinates.
     """
     diff = cv2.absdiff(prev_bgr, curr_bgr)
-    max_diff = np.max(diff, axis=2)
-    changed = max_diff >= TILE_PIXEL_DIFF_THRESHOLD
+    max_diff = cv2.max(cv2.max(diff[:, :, 0], diff[:, :, 1]), diff[:, :, 2])
+    _, changed = cv2.threshold(max_diff, TILE_PIXEL_DIFF_THRESHOLD - 1, 1, cv2.THRESH_BINARY)
     sh, sw = changed.shape[:2]
     if sh <= 0 or sw <= 0 or full_w <= 0 or full_h <= 0:
         return 0, None
 
-    row_edges = np.linspace(0, sh, TILE_GRID_ROWS + 1, dtype=int)
-    col_edges = np.linspace(0, sw, TILE_GRID_COLS + 1, dtype=int)
-    dirty_rows: list[int] = []
-    dirty_cols: list[int] = []
-    dirty_count = 0
-    for r in range(TILE_GRID_ROWS):
-        y1, y2 = int(row_edges[r]), int(row_edges[r + 1])
-        for c in range(TILE_GRID_COLS):
-            x1, x2 = int(col_edges[c]), int(col_edges[c + 1])
-            if y2 <= y1 or x2 <= x1:
-                continue
-            if int(np.count_nonzero(changed[y1:y2, x1:x2])) >= TILE_MIN_CHANGED_PIXELS:
-                dirty_count += 1
-                dirty_rows.append(r)
-                dirty_cols.append(c)
-
-    if dirty_count == 0:
-        return 0, None
     total_tiles = TILE_GRID_COLS * TILE_GRID_ROWS
-    if (dirty_count / total_tiles) > TILE_FULL_FRAME_RATIO:
-        return dirty_count, (0, 0, full_w, full_h)
-
     scale_x = full_w / float(sw)
     scale_y = full_h / float(sh)
-    ux1 = int(col_edges[min(dirty_cols)]) * scale_x
-    ux2 = int(col_edges[max(dirty_cols) + 1]) * scale_x
-    uy1 = int(row_edges[min(dirty_rows)]) * scale_y
-    uy2 = int(row_edges[max(dirty_rows) + 1]) * scale_y
+    if sh % TILE_GRID_ROWS == 0 and sw % TILE_GRID_COLS == 0:
+        tile_h = sh // TILE_GRID_ROWS
+        tile_w = sw // TILE_GRID_COLS
+        counts = changed.reshape(TILE_GRID_ROWS, tile_h, TILE_GRID_COLS, tile_w).sum(
+            axis=(1, 3)
+        )
+        dirty_mask = counts >= TILE_MIN_CHANGED_PIXELS
+        dirty_count = int(np.count_nonzero(dirty_mask))
+        if dirty_count == 0:
+            return 0, None
+        if (dirty_count / total_tiles) > TILE_FULL_FRAME_RATIO:
+            return dirty_count, (0, 0, full_w, full_h)
+        dirty_r_idx, dirty_c_idx = np.nonzero(dirty_mask)
+        ux1 = int(dirty_c_idx.min()) * tile_w * scale_x
+        ux2 = (int(dirty_c_idx.max()) + 1) * tile_w * scale_x
+        uy1 = int(dirty_r_idx.min()) * tile_h * scale_y
+        uy2 = (int(dirty_r_idx.max()) + 1) * tile_h * scale_y
+    else:
+        row_edges = np.linspace(0, sh, TILE_GRID_ROWS + 1, dtype=int)
+        col_edges = np.linspace(0, sw, TILE_GRID_COLS + 1, dtype=int)
+        dirty_rows: list[int] = []
+        dirty_cols: list[int] = []
+        dirty_count = 0
+        for r in range(TILE_GRID_ROWS):
+            y1, y2 = int(row_edges[r]), int(row_edges[r + 1])
+            for c in range(TILE_GRID_COLS):
+                x1, x2 = int(col_edges[c]), int(col_edges[c + 1])
+                if y2 <= y1 or x2 <= x1:
+                    continue
+                if int(np.count_nonzero(changed[y1:y2, x1:x2])) >= TILE_MIN_CHANGED_PIXELS:
+                    dirty_count += 1
+                    dirty_rows.append(r)
+                    dirty_cols.append(c)
+
+        if dirty_count == 0:
+            return 0, None
+        if (dirty_count / total_tiles) > TILE_FULL_FRAME_RATIO:
+            return dirty_count, (0, 0, full_w, full_h)
+
+        ux1 = int(col_edges[min(dirty_cols)]) * scale_x
+        ux2 = int(col_edges[max(dirty_cols) + 1]) * scale_x
+        uy1 = int(row_edges[min(dirty_rows)]) * scale_y
+        uy2 = int(row_edges[max(dirty_rows) + 1]) * scale_y
 
     rx1 = max(0, int(np.floor(ux1)) - TILE_ROI_MARGIN_PX)
     ry1 = max(0, int(np.floor(uy1)) - TILE_ROI_MARGIN_PX)
@@ -5132,40 +5150,162 @@ def _read_video_header(video_path: Path) -> tuple[int, float, float, int, int]:
     return total_frames, fps, duration_sec, width, height
 
 
-def _measure_tile_scan_ms_per_frame(video_path: Path, max_frames: int = 24) -> float:
-    """Measure steady-state sequential decode + 960x540 tile-diff ms/frame on a short sample."""
+def _cleanup_popen(proc: subprocess.Popen[bytes]) -> None:
+    """Close subprocess pipes and wait/terminate cleanly with zero leaks."""
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+        else:
+            proc.wait(timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+@contextmanager
+def _iter_tile_frames(
+    video_path: Path,
+    out_w: int,
+    out_h: int,
+    use_gpu: bool = True,
+    max_frames: Optional[int] = None,
+):
+    """
+    Yield (backend_label, frame_iterable) streaming resized BGR frames at (out_w, out_h).
+    Auto-uses FFmpeg GPU NVDEC + scale_cuda when use_gpu=True and seamlessly falls back
+    to OpenCV CPU decode + INTER_AREA resize on any probe/pipe error.
+    """
+    frame_bytes = out_w * out_h * 3
+    proc: Optional[subprocess.Popen[bytes]] = None
+    first_cuda_frame: Optional[np.ndarray] = None
+
+    if use_gpu and frame_bytes > 0 and shutil.which("nvidia-smi") is not None:
+        ffmpeg_exe = shutil.which("ffmpeg")
+        if ffmpeg_exe:
+            cmd = [
+                ffmpeg_exe,
+                "-v",
+                "error",
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_output_format",
+                "cuda",
+                "-i",
+                str(video_path),
+                "-fps_mode",
+                "passthrough",
+                "-vf",
+                f"scale_cuda={out_w}:{out_h},hwdownload,format=nv12,format=bgr24",
+            ]
+            if max_frames is not None and max_frames > 0:
+                cmd.extend(["-frames:v", str(max_frames)])
+            cmd.extend(["-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"])
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=frame_bytes * 4,
+                )
+                stdout = proc.stdout
+                raw = stdout.read(frame_bytes) if stdout is not None else b""
+                if len(raw) == frame_bytes:
+                    first_cuda_frame = (
+                        np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
+                    )
+                else:
+                    _cleanup_popen(proc)
+                    proc = None
+            except OSError:
+                if proc is not None:
+                    _cleanup_popen(proc)
+                proc = None
+
+    if proc is not None and first_cuda_frame is not None:
+        def _gen_cuda() -> Iterable[np.ndarray]:
+            emitted = 1
+            yield first_cuda_frame
+            stdout = proc.stdout
+            if stdout is None:
+                return
+            while max_frames is None or emitted < max_frames:
+                raw_buf = stdout.read(frame_bytes)
+                if len(raw_buf) < frame_bytes:
+                    break
+                yield np.frombuffer(raw_buf, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
+                emitted += 1
+
+        try:
+            yield "GPU NVDEC", _gen_cuda()
+        finally:
+            _cleanup_popen(proc)
+        return
+
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        return 0.0
-    try:
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-        if total_frames > max_frames * 2:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_frames * 0.15))
+        raise RuntimeError(f"Failed to open video file: {video_path}")
 
-        prev_tile: Optional[np.ndarray] = None
-        elapsed_list: list[float] = []
-        read_count = 0
-        while read_count < max_frames:
-            t0 = time.monotonic()
+    def _gen_cpu() -> Iterable[np.ndarray]:
+        emitted = 0
+        while max_frames is None or emitted < max_frames:
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
-            curr_tile = _prepare_tile_frame(frame)
-            if prev_tile is not None:
-                _detect_dirty_tiles(prev_tile, curr_tile, width, height)
-            dt_ms = (time.monotonic() - t0) * 1000.0
-            # Skip the very first frame (seek/decoder warm-up) when multiple frames are read
-            if read_count > 0:
-                elapsed_list.append(dt_ms)
-            prev_tile = curr_tile
-            read_count += 1
-        if not elapsed_list:
-            return 0.0
-        return sum(elapsed_list) / len(elapsed_list)
+            yield _prepare_tile_frame(frame)
+            emitted += 1
+
+    try:
+        yield "CPU", _gen_cpu()
     finally:
         cap.release()
+
+
+def _measure_tile_scan_ms_per_frame(
+    video_path: Path,
+    max_frames: int = 48,
+    use_gpu: bool = True,
+) -> tuple[float, str]:
+    """Measure steady-state sequential decode + 960x540 tile-diff (ms/frame, backend)."""
+    try:
+        _, _, _, width, height = _read_video_header(video_path)
+    except RuntimeError:
+        return 0.0, "CPU"
+    if width <= 0 or height <= 0:
+        return 0.0, "CPU"
+    out_w = min(width, TILE_DIFF_W)
+    out_h = min(height, TILE_DIFF_H)
+
+    prev_tile: Optional[np.ndarray] = None
+    elapsed_list: list[float] = []
+    backend = "CPU"
+    with _iter_tile_frames(
+        video_path, out_w=out_w, out_h=out_h, use_gpu=use_gpu, max_frames=max_frames
+    ) as (active_backend, frames):
+        backend = active_backend
+        t_prev = time.perf_counter()
+        for curr_tile in frames:
+            if prev_tile is not None:
+                _detect_dirty_tiles(prev_tile, curr_tile, width, height)
+                elapsed_list.append((time.perf_counter() - t_prev) * 1000.0)
+            prev_tile = curr_tile
+            t_prev = time.perf_counter()
+
+    if not elapsed_list:
+        return 0.0, backend
+    # Drop initial warm-up frames so ETA reflects steady-state streaming throughput
+    warmup = 4 if len(elapsed_list) > 12 else (1 if len(elapsed_list) > 2 else 0)
+    trimmed = elapsed_list[warmup:]
+    return (sum(trimmed) / len(trimmed)), backend
 
 
 def _scan_video_static_profile(
@@ -5173,21 +5313,16 @@ def _scan_video_static_profile(
     scene_threshold: float = 12.0,
     static_refresh_frames: int = 120,
     scene_cooldown_sec: float = 0.25,
+    use_gpu: bool = True,
 ) -> dict[str, object]:
     """
     Single sequential decode-only pass (zero OCR / zero AI) computing exact
     static, Dirty-ROI, full-frame OCR, and VLM keyframe / non-static counts.
+    Auto-uses GPU NVDEC + scale_cuda when available with seamless SIMD CPU fallback.
     """
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open video file: {video_path}")
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
-    if fps <= 0:
-        fps = 30.0
-    est_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    est_total, fps, _, width, height = _read_video_header(video_path)
+    out_w = min(width, TILE_DIFF_W)
+    out_h = min(height, TILE_DIFF_H)
     frame_area = float(max(width * height, 1))
 
     static_frames = 0
@@ -5198,7 +5333,7 @@ def _scan_video_static_profile(
     last_tile_bgr: Optional[np.ndarray] = None
     consecutive_static = 0
 
-    # VLM exact counts (same single decode pass, 320x180 gray)
+    # VLM exact counts (same single decode pass, downscaled from tile_bgr to 320x180 gray)
     keyframes = 0
     non_static_vlm_frames = 0
     prev_small_gray: Optional[np.ndarray] = None
@@ -5209,10 +5344,16 @@ def _scan_video_static_profile(
 
     t_start = time.monotonic()
     frame_idx = 0
-    try:
+    scan_backend = "CPU"
+    with _iter_tile_frames(
+        video_path, out_w=out_w, out_h=out_h, use_gpu=use_gpu
+    ) as (active_backend, frames):
+        scan_backend = active_backend
         with Progress(
             SpinnerColumn(),
-            TextColumn("[bold cyan]Scanning frames for exact static/motion profile[/bold cyan]"),
+            TextColumn(
+                f"[bold cyan]Scanning frames ({scan_backend}) for exact static/motion profile[/bold cyan]"
+            ),
             BarColumn(),
             TextColumn("{task.completed}/{task.total} frames"),
             TimeElapsedColumn(),
@@ -5220,14 +5361,10 @@ def _scan_video_static_profile(
             console=console,
         ) as progress:
             task_id = progress.add_task("scan_static", total=max(est_total, 1))
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
+            for curr_tile in frames:
                 ts = frame_idx / fps
 
                 # Tile-mode exact classification (matches process_video_frames_parallel)
-                curr_tile = _prepare_tile_frame(frame)
                 force_refresh = (
                     static_refresh_frames > 0 and consecutive_static >= static_refresh_frames
                 )
@@ -5255,7 +5392,7 @@ def _scan_video_static_profile(
 
                 # Exact VLM keyframes + non-static counts
                 small_gray = cv2.cvtColor(
-                    cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                    cv2.resize(curr_tile, (320, 180), interpolation=cv2.INTER_AREA),
                     cv2.COLOR_BGR2GRAY,
                 )
                 is_kf = False
@@ -5295,8 +5432,6 @@ def _scan_video_static_profile(
 
                 frame_idx += 1
                 progress.update(task_id, advance=1)
-    finally:
-        cap.release()
 
     scan_wall_sec = time.monotonic() - t_start
     duration_sec = frame_idx / fps if fps > 0 else 0.0
@@ -5312,6 +5447,7 @@ def _scan_video_static_profile(
         "keyframes": keyframes,
         "non_static_vlm_frames": non_static_vlm_frames,
         "scan_wall_sec": scan_wall_sec,
+        "scan_backend": scan_backend,
         "width": width,
         "height": height,
         "fps": fps,
@@ -5430,19 +5566,30 @@ def run_hardware_benchmark(
     )
     scan_bucket = cache_entries.get(scan_profile_key)
     scan_ms_per_frame = 0.0
+    scan_backend = "CPU"
+    cached_scan = (
+        scan_bucket.get("__tile_scan__") if isinstance(scan_bucket, dict) else None
+    )
     if (
         not refresh_benchmark
-        and isinstance(scan_bucket, dict)
-        and isinstance(scan_bucket.get("__tile_scan__"), dict)
+        and isinstance(cached_scan, dict)
+        and cached_scan.get("scan_version") == 2
     ):
-        scan_ms_per_frame = float(scan_bucket["__tile_scan__"].get("scan_ms_per_frame", 0.0))
+        scan_ms_per_frame = float(cached_scan.get("scan_ms_per_frame", 0.0))
+        scan_backend = str(cached_scan.get("scan_backend", "CPU"))
     else:
-        scan_ms_per_frame = _measure_tile_scan_ms_per_frame(video_path)
+        scan_ms_per_frame, scan_backend = _measure_tile_scan_ms_per_frame(
+            video_path, use_gpu=use_gpu
+        )
         if scan_ms_per_frame > 0.0:
             if not isinstance(scan_bucket, dict):
                 scan_bucket = {}
                 cache_entries[scan_profile_key] = scan_bucket
-            scan_bucket["__tile_scan__"] = {"scan_ms_per_frame": round(scan_ms_per_frame, 4)}
+            scan_bucket["__tile_scan__"] = {
+                "scan_ms_per_frame": round(scan_ms_per_frame, 4),
+                "scan_backend": scan_backend,
+                "scan_version": 2,
+            }
             cache_dirty = True
 
     static_profile: Optional[dict[str, object]] = None
@@ -5451,6 +5598,7 @@ def run_hardware_benchmark(
             video_path=video_path,
             scene_threshold=scene_threshold,
             static_refresh_frames=static_refresh_frames,
+            use_gpu=use_gpu,
         )
         total_frames = int(static_profile["total_frames"])
         fps = float(static_profile["fps"])
@@ -5463,18 +5611,21 @@ def run_hardware_benchmark(
         sp_full = int(static_profile["full_ocr_frames"])
         sp_roi_area = float(static_profile["avg_roi_area_ratio"])
         sp_kf = int(static_profile["keyframes"])
+        sp_backend = str(static_profile.get("scan_backend", scan_backend))
+        sp_wall = float(static_profile.get("scan_wall_sec", 0.0))
         static_pct = (sp_static * 100.0 / total_frames) if total_frames > 0 else 0.0
         console.print(
-            f"[bold cyan]Exact Static-Frame Profile:[/bold cyan] {total_frames:,} frames -> "
-            f"{sp_static:,} static ({static_pct:.1f}% skipped) | "
+            f"[bold cyan]Exact Static-Frame Profile ({sp_backend}, {sp_wall:.1f}s):[/bold cyan] "
+            f"{total_frames:,} frames -> {sp_static:,} static ({static_pct:.1f}% skipped) | "
             f"{sp_roi:,} dirty-ROI (avg {sp_roi_area * 100.0:.0f}% area) | "
             f"{sp_full:,} full-frame OCR | {sp_kf:,} VLM keyframes"
         )
     elif scan_ms_per_frame > 0.0:
         est_scan_str = _format_duration(total_frames * (scan_ms_per_frame / 1000.0))
         console.print(
-            f"[dim]Optional 1-pass exact static-frame scan (--scan-static): est. {est_scan_str} "
-            f"({total_frames:,} frames @ {scan_ms_per_frame:.2f} ms/frame, zero OCR/AI)[/dim]"
+            f"[dim]Optional 1-pass exact static-frame scan (--scan-static, {scan_backend}): "
+            f"est. {est_scan_str} ({total_frames:,} frames @ {scan_ms_per_frame:.2f} ms/frame, "
+            "zero OCR/AI)[/dim]"
         )
 
     ocr_table = Table(title="OCR Model Benchmark & Local ETA (3-frame seek: 1 warm-up + 2 timed)")
