@@ -170,23 +170,26 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
 
 ### Phase 2 — Post-Redaction Verification & Refinement *(ONLY after `<name>_redacted.mp4` exists)*
 
-5. **Ask User to Pick Post-Redaction Verifier**:
-   Use `ask_question` to choose:
-   - **Local Gemma 4 Vision** *(100% offline, zero video egress)*
-   - **Cloud Gemini `read_file`** *(direct full-video multimodal QA)*
-   - **Both** *(Local Gemma 4 Vision first → Cloud Gemini `read_file` second opinion)*
-   - **Done (Automated Only)** *(skip visual QA)*
+5a. **Run Instant Local VLM Benchmark FIRST (before asking the user to pick a verifier)**:
+    Run the instant VLM benchmark directly on `<name>_redacted.mp4` (uses the per-machine hardware benchmark cache for instant lookup with `0` frames decoded when already measured, or seeks 3 frames on a cache miss — pass `--refresh-benchmark` to re-measure):
+    ```powershell
+    python redact_video_pii.py "<name>_redacted.mp4" --benchmark --benchmark-models "vlm"
+    ```
+    - If `vlm` succeeds, record the measured `ms/frame`, exact `0.5 FPS`, `1.0 FPS`, `2.0 FPS`, and `All frames` ETAs (`Reused conv` vs `Fresh conv`), plus the exact `--scan-static` duration (`total_frames × scan_ms_per_frame`, zero AI/OCR).
+    - If `vlm` fails or is unavailable, note the reason — **do NOT offer `Local Gemma 4 Vision` or `Both` in Step 5b** (honoring the Strict Benchmark-Before-Pick Rule).
+
+5b. **Ask User to Pick Post-Redaction Verifier**:
+    Use `ask_question` to choose — embedding the **real computed Local Gemma 4 Vision ETAs** (`0.5 / 1.0 / 2.0 FPS`, `All frames`, and `--scan-static` ETA) directly inside the `Local Gemma 4 Vision` and `Both` choice labels whenever Step 5a succeeded:
+    - **Local Gemma 4 Vision** *(100% offline, zero video egress — include computed ETAs from Step 5a; omit if Step 5a failed/unavailable)*
+    - **Cloud Gemini `read_file`** *(direct full-video multimodal QA)*
+    - **Both** *(Local Gemma 4 Vision first → Cloud Gemini `read_file` second opinion — include computed ETAs from Step 5a; omit if Step 5a failed/unavailable)*
+    - **Done (Automated Only)** *(skip visual QA)*
 
 6. **Run Local Gemma 4 Vision Verification** *(if **Local Gemma 4 Vision** or **Both**)*:
-   - **Always** run the instant VLM benchmark directly on `<name>_redacted.mp4` first (uses the per-machine hardware benchmark cache for instant `< 0.2s` lookup when already measured, or seeks 3 frames on a cache miss — pass `--refresh-benchmark` to re-measure):
-     ```powershell
-     python redact_video_pii.py "<name>_redacted.mp4" --benchmark --benchmark-models "vlm"
-     ```
-     If the `vlm` benchmark fails or is unavailable, **do NOT offer VLM sampling modes (`keyframes` / `sample` / `non-static` / `all`)** — report the reason and fall back cleanly to **Cloud Gemini `read_file`** or **Done**.
-   - Only after the `vlm` benchmark succeeds, show the measured `ms/frame`, exact `0.5 FPS`, `1.0 FPS`, `2.0 FPS`, and `All frames` ETAs (`Reused conv` vs `Fresh conv`, zero `~15%` guessing), and the exact estimated `--scan-static` duration (`~Xs`). Ask whether to run `--benchmark --benchmark-models "vlm" --scan-static` first for **exact** `keyframes` & `non-static` counts/ETAs (or skip straight to choosing a sampling mode), then use `ask_question` to pick the **VLM sampling mode**:
-     - `keyframes` *(fastest — scene changes only)*
+   - Using the Step 5a numbers (zero `~15%` guessing), ask whether to run `--benchmark --benchmark-models "vlm" --scan-static` first for **exact** `keyframes` & `non-static` counts/ETAs (showing the computed `--scan-static` duration from Step 5a) or skip straight to choosing a sampling mode, then use `ask_question` to pick the **VLM sampling mode** (showing each option's computed ETA):
+     - `keyframes` *(fastest — scene changes only; exact count & ETA once `--scan-static` runs)*
      - `sample` *(`--vlm-verify-fps 0.5 / 1.0 / 2.0`)*
-     - `non-static` *(all changed frames)*
+     - `non-static` *(all changed frames; exact count & ETA once `--scan-static` runs)*
      - `all` *(every raw frame)*
    - Run standalone verification on `<name>_redacted.mp4` (**no OCR, no Presidio, no FFmpeg re-render**):
      ```powershell
