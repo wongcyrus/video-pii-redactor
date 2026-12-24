@@ -132,8 +132,11 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      Present the exact `static` / `dirty-ROI` (with avg area %) / `full-frame OCR` / `VLM keyframes` counts and the **`Tile mode (exact)`** ETA column.
    - **No — Skip static scan**: Proceed directly to Step 3 using the exact `1.0 FPS` / `2.0 FPS` / `All frames` ETAs.
 
-3. **Ask User to Pick Final OCR Model, Sampling & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
+3. **Ask User to Pick Final OCR Model, Sampling, Execution Interface & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
    Use `ask_question` to confirm:
+   - **Execution Interface:**
+     - **Run in CLI terminal** *(standard headless execution with Rich progress banners)*
+     - **Run in Google ADK Web UI (`adk web`)** *(live browser streaming of every frame batch, audio chunk, FFmpeg milestone, and VLM frame at `http://127.0.0.1:8000`)*
    - **OCR Model:** Offer **ONLY** the OCR models that were selected in Step 1 and succeeded in Step 2, each labeled with its measured `ms/frame` and ETAs. Do **NOT** list unbenchmarked or failed OCR models as selectable choices.
    - **OCR Sampling:** `--no-sample` *(all non-static frames, recommended)* vs `--sample --sample-fps <rate>` *(faster keyframe sampling; risks brief leaks during rapid transitions)*.
    - **Redaction Flags (multi-select):**
@@ -145,7 +148,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      - `--self-heal` (`--self-heal-max-iters`, default `2`): Opt-in ADK `LoopAgent` that runs targeted `2.0×` high-sensitivity re-OCR + adjacent-frame check on flagged VLM frames, patches `_redaction_report.json`, fast re-renders via `--segments-json`, and re-verifies only those frames.
      - `--no-person`: Disable English spaCy `PERSON` NER to cut UI/prose false positives.
      - `--cq 26`: Smaller output video under the 100 MB Gemini `read_file` limit (default `20`).
-     - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`). *(Tip: run `.\.venv\Scripts\adk.exe web` against `adk_redactor/` for live browser inspection of the ADK multi-agent workflow and traces.)*
+     - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
      - `--custom-terms`: Comma-separated PII blocklist or path to a `.txt` file (names/usernames only — never module or institution names).
      - `--static-mode`: Static-frame strategy when `--no-sample` is active: `tile` (default — `960×540` BGR max-channel `8×6` tile-grid diff + Dirty-ROI partial OCR + retroactive static-run backfill + 1-frame motion gap bridging), `legacy` (`320×180` gray), or `off` (OCR every frame, zero static skipping).
      - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
@@ -159,17 +162,26 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    Keep these defaults unless the user asks to change them: `--gpu` (auto CUDA/NVENC with CPU fallback; `--no-gpu` forces CPU), `--workers 0` (auto-tune), and `--resume` (automatic checkpoint resume). For `--llm-guard-prompt`, copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists following the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol).
 
 4. **Run Redaction**:
-   Execute from the workspace root (prefer `.venv\Scripts\python.exe` if `.venv` exists):
-   ```powershell
-   python redact_video_pii.py "<input_video.mp4>" --ocr-model <mobile|server>
-   ```
-   Append `--ocr-engine tesseract`, `--sample --sample-fps 4.0`, `--no-gpu`, `--custom-terms`, `--no-person`, `--llm-guard`, `--cq 26`, `--trace`, `--static-refresh-frames <N>`, `--preview-frames`, or `--output` as needed.
+   - **If the user chose `Run in Google ADK Web UI (adk web)`** (or asked to watch live in the browser):
+     1. Check if port `8000` is already listening; if not, start `.\.venv\Scripts\adk.exe web --port 8000` in the background (`IsDaemon: true`).
+     2. **Always give the user the clickable browser link** [`http://127.0.0.1:8000`](http://127.0.0.1:8000), instruct them to select **`adk_redactor`**, and provide the **exact ready-to-paste prompt line** containing their chosen `<input_video.mp4>` path and Step 3 flags, e.g.:
+        ```text
+        "<input_video.mp4>" --ocr-model <mobile|server> [--sample-fps 2.0] [--llm-guard] [--redact-audio --parallel-audio] [--self-heal]
+        ```
+        so they can watch live ADK `Event`s, state deltas, and traces stream in real time.
+   - **If the user chose `Run in CLI terminal`**:
+     Execute from the workspace root (prefer `.venv\Scripts\python.exe` if `.venv` exists):
+     ```powershell
+     python redact_video_pii.py "<input_video.mp4>" --ocr-model <mobile|server>
+     ```
+     Append `--ocr-engine tesseract`, `--sample --sample-fps 4.0`, `--no-gpu`, `--custom-terms`, `--no-person`, `--llm-guard`, `--redact-audio`, `--parallel-audio` / `--no-parallel-audio`, `--self-heal`, `--cq 26`, `--trace`, `--static-refresh-frames <N>`, `--preview-frames`, or `--output` as needed.
 
    After redaction finishes:
    - Confirm `<name>_redacted.mp4` was created and is non-empty.
    - Inspect `<name>_redaction_report.json` (zero raw PII text) and summarize `entity_summary`, `total_redaction_segments`, and `encoder` (`h264_nvenc` or `libx264`).
    - If `--llm-guard` was used, report the `llm_guard` block (`model`, `runtime`, `prompt`, `unique_lines_checked`, `spans_found`, `unparsed_lines`). A non-zero `unparsed_lines` means those lines were covered by the regex/NER recognizers only.
    - If `--redact-audio` was used, report the `audio_redaction` block (`model`, `runtime`, `mode`, `chunks_checked`, `total_audio_sec`, and `flagged_segments` timestamps + categories — zero raw spoken transcript text).
+   - If `--trace` was enabled, **always give the user the clickable [`https://ui.perfetto.dev`](https://ui.perfetto.dev) link** alongside the generated `<output_stem>_redaction_trace.perfetto.json` path (100% client-side drag-and-drop, zero upload).
    - If `--preview-frames` was enabled, check `./debug_redactions/` for annotated debug PNGs.
 
 ### Phase 2 — Post-Redaction Verification & Refinement *(ONLY after `<name>_redacted.mp4` exists)*
