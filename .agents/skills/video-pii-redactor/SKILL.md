@@ -100,7 +100,8 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
 ### Phase 1 — OCR & Guard Benchmark & Redaction (on `<input_video.mp4>`)
 
 1. **Ask User to Pick Phase 1 Candidate Models to Benchmark** (skip to Step 3 if the user already specified exact flags):
-   Use `ask_question` to let the user choose which Phase 1 candidates to test on their hardware (multi-select, plus **"Skip benchmark"** if they already know their preferred model). **Only models selected here and successfully benchmarked in Step 2 will be offered in Step 3** (unless **"Skip benchmark"** is chosen):
+   Use `ask_question` to let the user choose which Phase 1 candidates to test on their hardware, placing **`Benchmark all Phase 1 models`** first as the default recommended one-click option (plus individual candidates for custom subsets, and **"Skip benchmark"**). **Only models selected here and successfully benchmarked in Step 2 will be offered in Step 3** (unless **"Skip benchmark"** is chosen):
+   - **`(Recommended) Benchmark all Phase 1 models`** (`v5-server,v5-mobile,tesseract,llm-guard,audio`): Tests every installed Phase 1 OCR, text-guard, and audio model in one click (gracefully skips any optional model that isn't installed).
    - **`PP-OCRv5 mobile`** (`v5-mobile`): ~20 MB ONNX, fast, unified EN + 繁/簡中.
    - **`PP-OCRv5 server`** (`v5-server`): ~165 MB ONNX, highest dense-UI / table accuracy.
    - **`Tesseract`** (`tesseract`): CPU `eng + chi_tra` fallback (`2.0×` upscale).
