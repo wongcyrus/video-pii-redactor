@@ -470,6 +470,7 @@ def _extract_ocr_lines_timed(
 DETECTOR_VERSION = 6
 
 _LOOPBACK_IPS: frozenset[str] = frozenset({"127.0.0.1", "0.0.0.0", "::1"})
+_IPV4_RE = re.compile(r"(?<![0-9])(?:\d{1,3}\.){3}\d{1,3}(?![0-9])")
 
 # Legacy static-frame reuse (320x180 grayscale): a frame is "unchanged" only if the
 # global mean difference is tiny AND no text-shaped region changed.
@@ -1534,7 +1535,7 @@ def build_analyzer(
                 ),
                 Pattern(
                     name="slack_token",
-                    regex=r"(?<![A-Za-z0-9_\-])xox[baprs]-[0-9A-Za-z\-]{10,}(?![A-Za-z0-9_\-])",
+                    regex=r"(?<![A-Za-z0-9_\-])[xX][oO0][xX][baprs]-[0-9A-Za-z\-]{10,}(?![A-Za-z0-9_\-])",
                     score=0.90,
                 ),
                 Pattern(
@@ -2676,6 +2677,14 @@ def _analyze_ocr_lines(
                 if res.entity_type in ("IP_ADDRESS", "URL"):
                     matched_raw = line_text[res.start : res.end].strip()
                     if matched_raw in _LOOPBACK_IPS:
+                        continue
+                # Prevent built-in PhoneRecognizer from flagging dotted IPv4 addresses
+                # (including loopback pairs like "127.0.0.1 0.0.0.0") as PHONE_NUMBER.
+                if res.entity_type == "PHONE_NUMBER":
+                    matched_raw = line_text[res.start : res.end].strip()
+                    if "." in matched_raw and not any(
+                        ch.isdigit() for ch in _IPV4_RE.sub("", matched_raw)
+                    ):
                         continue
 
                 overlapping = [

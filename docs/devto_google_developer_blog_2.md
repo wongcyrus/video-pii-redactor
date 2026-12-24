@@ -283,4 +283,6 @@ Explore the full source code, copy [`llm_guard_prompt.example.txt`](https://gith
 
 **Continue to [Part 3: Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao):** Adding privacy-safe **OpenTelemetry** tracing across the local pipeline and Google ADK spans—so you can profile frame reuse, OCR, and Gemma 4 E2B batch latencies without ever capturing a single character of raw PII in your trace logs.
 
+**Also see [Part 4: Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md):** One local 2.3 GB model serving text, native audio, and vision QA—plus the 333-µs FFmpeg bug it caught offline.
+
 Thanks to the readers whose sharp questions drove every fix in this post!

@@ -11,6 +11,7 @@ This is Part 3 of our **Privacy-First Video PII Redaction** series:
 
 - [Part 1: Privacy-First Video PII Redaction with Google Antigravity and Gemini](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3)
 - [Part 2: Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8)
+- [Part 4: Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md)
 
 Once Part 2 added text-aware static-frame reuse, hardened Presidio rules, and an in-process **Gemma 4 E2B** guard (`--llm-guard`) orchestrated by **Google ADK**, a single 23.45-second 1080p60 clip took **`6m 27s`** on an NVIDIA RTX A5000.
 
@@ -176,5 +177,6 @@ Across three posts, we went from a simple offline screen-recording redactor to a
 1. **[Part 1](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3):** 100% local edge redaction orchestrated by **Google Antigravity Skills** and verified with **Gemini** multimodal `read_file`.
 2. **[Part 2](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8):** Hardened post-OCR detection plus an in-process **Gemma 4 E2B** guard built on **Google ADK** + **LiteRT-LM**.
 3. **Part 3 (this post):** Defense-in-depth **OpenTelemetry** tracing and client-side **Google Perfetto** flamegraphs—proving `0.2%` ADK overhead, `80.3%` line caching, a `~2.8×` cross-frame batching win, and `0` PII leaks.
+4. **[Part 4](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md):** One local **Gemma 4 E2B** model across text, native audio, and vision QA on **LiteRT-LM**—plus the 333-µs FFmpeg bug it caught offline and `960×540` Dirty-ROI GPU NVDEC acceleration.
 
 All source code, `.agents/skills/video-pii-redactor/SKILL.md`, and `llm_guard_prompt.example.txt` are available at **[wongcyrus/video-pii-redactor](https://github.com/wongcyrus/video-pii-redactor)**. Give `--trace` a try on your own recordings, drop the `.perfetto.json` into `ui.perfetto.dev`, and see what your local AI pipeline is *really* spending time on—without leaking a single character of sensitive data.

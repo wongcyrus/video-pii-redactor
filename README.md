@@ -17,6 +17,7 @@ Built for educators, engineers, and developer advocates working with bilingual (
 > - [Part 1 — Privacy-First Video PII Redaction with Google Antigravity and Gemini](docs/devto_google_developer_blog.md) ([Dev.to](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3))
 > - [Part 2 — Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](docs/devto_google_developer_blog_2.md) ([Dev.to](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8))
 > - [Part 3 — Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](docs/devto_google_developer_blog_3.md) ([Dev.to](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao))
+> - [Part 4 — Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](docs/devto_google_developer_blog_4.md)
 
 ---
 
@@ -378,6 +379,6 @@ Run the recognizer, hardening, and zero-mock end-to-end sample-image test suite 
 ```
 
 - `tests/test_recognizers_and_hardening.py` — Unit & regression tests for regex boundaries, explicit `global_regex_flags`, HKID Mod-11 validation, `SECRET_KEY`, loopback IP filtering, static-frame refresh, tracing scrubber, `--benchmark`, and `--vlm-verify`.
-- `tests/test_sample_image_redaction.py` — Real end-to-end test (actual `RapidOCR` `v5-mobile` + Presidio + `cv2.QRCodeDetector` + Haar cascade + FFmpeg render, zero mocks) over a synthetic `1600×1100` dashboard containing all 16 always-on PII categories, 6 negative controls, a pure-Python ISO Version-1 QR code, and the synthetic fictional portrait fixture at `tests/fixtures/sample_face.png`.
+- `tests/test_sample_image_redaction.py` — Real end-to-end tests (`49` tests total across the suite, actual `RapidOCR` `v5-mobile` + Presidio + `cv2.QRCodeDetector` + Haar cascade + FFmpeg render, zero mocks) covering a synthetic `1600×1100` dashboard (all 16 always-on PII categories, 6 negative controls, pure-Python ISO Version-1 QR code, and fictional `tests/fixtures/sample_face.png`) plus a `1600×1000` dark-mode VS Code `.env.local` / terminal secrets fixture (`AIza`, `AKIA`, `ghp_`, `github_pat_`, `sk-proj-`, `xoxb-`, JWT, `Bearer`, `DB_PASSWORD`, non-loopback IPv4, and negative controls).
 - `tests/test_sample_audio_redaction.py` — Unit tests for RMS VAD chunking and FFmpeg mute/bleep filtergraphs, plus a real end-to-end synthetic-audio test (Windows `System.Speech` TTS 2-phrase WAV muxed to `.mp4` → actual `litert-lm` + `gemma-4-E2B-it` native audio PII detection → real FFmpeg `mute` & 1 kHz `bleep` verification, zero mocks).
 - `tests/test_static_frame_enhancements.py` — Zero-mock tests for `960×540` BGR `8×6` tile-grid diff (small 12px email & compact 3-char Chinese name), real `RapidOCR` `v5-mobile` Dirty-ROI partial OCR on a 3-frame `1280×720` video with shifting face + new `HKID`, retroactive static-run backfill, 1-frame motion gap bridging, and `StaticMode.OFF`.
