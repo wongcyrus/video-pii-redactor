@@ -5,7 +5,7 @@ A **privacy-first, 100% offline** Python CLI for Windows 11 that detects and red
 Built for educators, engineers, and developer advocates working with bilingual (English + Traditional Chinese) portal recordings, the local pipeline combines:
 
 - **OpenCV** frame streaming with **static-frame reuse** and crash-safe JSONL checkpoint/resume
-- **RapidOCR** (PaddleOCR ONNX, default) with automatic NVIDIA CUDA GPU probing and CPU fallback—or optional **Tesseract OCR** (`eng` + `chi_tra`)
+- **RapidOCR v3+ (`PP-OCRv5`)** (default, unified Traditional/Simplified Chinese + English ONNX) with cross-platform CPU `onnxruntime`, automatic NVIDIA CUDA GPU probing (`server` on GPU / `mobile` on CPU), legacy `rapidocr-onnxruntime` (`PP-OCRv4`) fallback—or optional **Tesseract OCR** (`eng` + `chi_tra`)
 - **Microsoft Presidio** (offline spaCy NER + built-in recognizers) extended with custom Hong Kong / VTC recognizers (`VTC_STUDENT_ID`, `HK_ROMANIZED_NAME`, `ZH_PERSON`, optional `VTC_MODULE_CODE`, and `CUSTOM_TERM`)
 - **Optional in-process Gemma 4 guard** (`--llm-guard`): Google ADK driving a small Gemma model on **LiteRT-LM** inside the CLI process, as a second pass over OCR text
 - **FFmpeg** interval-merged solid-bar rendering (`h264_nvenc` auto-probe with `libx264` fallback) preserving original audio and resolution
@@ -54,9 +54,11 @@ At runtime, [`redact_video_pii.py`](redact_video_pii.py) enforces `HF_HUB_OFFLIN
 
 #### RapidOCR (Default — Recommended for Dense UI Tables)
 
-`rapidocr-onnxruntime` is installed via [`requirements.txt`](requirements.txt) and runs on **CPU out of the box**.
+`rapidocr>=3.0.0` (**`PP-OCRv5`**, unified Traditional/Simplified Chinese + English) and `onnxruntime>=1.19.0` are installed via [`requirements.txt`](requirements.txt) and run on **CPU out of the box** across **Windows, macOS, and Linux (x64 & ARM64)**. If `rapidocr` v3 is not installed, the script automatically falls back to legacy `rapidocr-onnxruntime` (`PP-OCRv4`).
 
-For **optional NVIDIA GPU acceleration**, check your CUDA version with `nvidia-smi` and `nvcc --version`, then swap `onnxruntime` for `onnxruntime-gpu`:
+> **One-time model cache:** On first run, `rapidocr` v3 downloads the `PP-OCRv5` ONNX weights once (~15 MB for `mobile`, ~165 MB for `server` — cached locally inside the package) so all subsequent runs stay 100% offline.
+
+For **optional NVIDIA GPU acceleration**, check your CUDA version with `nvidia-smi` and `nvcc --version`, then swap `onnxruntime` for `onnxruntime-gpu` (`--ocr-model auto` automatically selects `server` on CUDA GPU and `mobile` on CPU):
 
 - **CUDA 12.x** (e.g., 12.6):
   ```powershell
@@ -166,7 +168,8 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--sample-fps` | `2.0` | Baseline OCR sampling rate in FPS when `--sample` is enabled (`0.1`–`30.0`). |
 | `--scene-threshold` | `12.0` | Mean pixel-diff threshold (`1.0`–`100.0`, 0–255 scale) to trigger immediate scene-change OCR when `--sample` is enabled. |
 | `--static-refresh-frames` | `120` | Force a fresh full-frame OCR after this many consecutive static-reused frames (`0`–`3600`; `0` disables periodic refresh). |
-| `--ocr-engine` | `rapidocr` | OCR backend: `rapidocr` (PaddleOCR ONNX, best for UI tables) or `tesseract`. |
+| `--ocr-engine` | `rapidocr` | OCR backend: `rapidocr` (`PP-OCRv5` ONNX via `rapidocr>=3.0.0`, with automatic fallback to legacy `rapidocr-onnxruntime`) or `tesseract`. |
+| `--ocr-model` | `auto` | RapidOCR `PP-OCRv5` model tier: `auto` (`server` on CUDA GPU, `mobile` on CPU / ARM64), `mobile`, or `server`. |
 | `--ocr-scale` | `1.0` (`rapidocr`) / `2.0` (`tesseract`) | Upscale factor before OCR (`1.0`–`4.0`). |
 | `--gpu` / `--no-gpu` | `--gpu` | Auto-use NVIDIA GPU (CUDA OCR + `h264_nvenc`) when available; pass `--no-gpu` for CPU-only execution. |
 | `--workers`, `-w` | `0` *(auto)* | Parallel OCR workers (`0` = hill-climbing auto-tune; caps: 2 for RapidOCR CUDA, `min(cpu_count, 8)` for RapidOCR CPU, `cpu_count` for Tesseract; manual range `1`–`64`). |

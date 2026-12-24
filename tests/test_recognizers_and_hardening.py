@@ -364,5 +364,82 @@ class TestFlickerAndPrivacyScrubber(unittest.TestCase):
             self.assertEqual(rec["attributes"]["frame_idx"], 7)
 
 
+class TestRapidOcrV3AndModelSelection(unittest.TestCase):
+    def test_resolve_ocr_model(self) -> None:
+        self.assertEqual(rvp._resolve_ocr_model(rvp.OcrModel.AUTO, use_cuda=True), "server")
+        self.assertEqual(rvp._resolve_ocr_model(rvp.OcrModel.AUTO, use_cuda=False), "mobile")
+        self.assertEqual(rvp._resolve_ocr_model(rvp.OcrModel.MOBILE, use_cuda=True), "mobile")
+        self.assertEqual(rvp._resolve_ocr_model(rvp.OcrModel.SERVER, use_cuda=False), "server")
+        self.assertEqual(rvp._resolve_ocr_model("auto", use_cuda=True), "server")
+        self.assertEqual(rvp._resolve_ocr_model("mobile", use_cuda=True), "mobile")
+
+    def test_extract_ocr_lines_rapidocr_v3_and_legacy_outputs(self) -> None:
+        from types import SimpleNamespace
+
+        frame = np.full((120, 400, 3), 255, dtype=np.uint8)
+        box1 = [[10, 10], [180, 10], [180, 36], [10, 36]]
+        box2 = [[190, 10], [360, 10], [360, 36], [190, 36]]
+        v3_out = SimpleNamespace(
+            boxes=np.array([box1, box2]),
+            txts=("ID: 212345678", "陳大文"),
+            scores=np.array([0.99, 0.96]),
+        )
+        legacy_out = ([(box1, "ID: 212345678", 0.99), (box2, "陳大文", 0.96)], [0.1, 0.0, 0.2])
+
+        with patch.object(rvp, "_get_rapidocr", return_value=lambda _img: v3_out):
+            lines_v3 = rvp.extract_ocr_lines_rapidocr(frame, ocr_scale=1.0, use_cuda=True)
+        self.assertEqual(len(lines_v3), 1)
+        self.assertEqual(lines_v3[0][0], "ID: 212345678 陳大文")
+        self.assertEqual(len(lines_v3[0][1]), 2)
+
+        with patch.object(rvp, "_get_rapidocr", return_value=lambda _img: legacy_out):
+            lines_legacy = rvp.extract_ocr_lines_rapidocr(frame, ocr_scale=1.0, use_cuda=False)
+        self.assertEqual(len(lines_legacy), 1)
+        self.assertEqual(lines_legacy[0][0], "ID: 212345678 陳大文")
+
+        # Empty outputs return []
+        empty_v3 = SimpleNamespace(boxes=None, txts=None, scores=None)
+        self.assertEqual(rvp._parse_rapidocr_output(empty_v3), [])
+        self.assertEqual(rvp._parse_rapidocr_output((None, None)), [])
+
+    def test_checkpoint_includes_ocr_model_and_cli_help(self) -> None:
+        from typer.testing import CliRunner
+
+        runner = CliRunner()
+        res = runner.invoke(rvp.app, ["--help"])
+        self.assertEqual(res.exit_code, 0)
+        self.assertIn("--ocr-model", res.output)
+
+        analyzer, entities = rvp.build_analyzer([], include_person=False)
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "clip.mp4"
+            ckpt = pathlib.Path(td) / "ckpt.jsonl"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (256, 128))
+            vw.write(np.full((128, 256, 3), 240, dtype=np.uint8))
+            vw.release()
+            with patch.object(rvp, "extract_ocr_lines", return_value=[]):
+                rvp.process_video_frames_parallel(
+                    video_path=clip,
+                    analyzer=analyzer,
+                    entities=entities,
+                    ocr_lang="ch+en",
+                    padding_px=4,
+                    min_score=0.4,
+                    sample_fps=2.0,
+                    scene_threshold=12.0,
+                    no_sample=True,
+                    workers=1,
+                    preview_frames=False,
+                    preview_dir=pathlib.Path(td) / "prev",
+                    checkpoint_path=ckpt,
+                    resume=False,
+                    use_cuda=True,
+                    ocr_model=rvp.OcrModel.AUTO,
+                )
+            header = json.loads(ckpt.read_text(encoding="utf-8").splitlines()[0])["header"]
+            self.assertEqual(header["ocr_model"], "server")
+
+
 if __name__ == "__main__":
     unittest.main()

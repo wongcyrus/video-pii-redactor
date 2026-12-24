@@ -2,8 +2,9 @@
 name: video-pii-redactor
 description: >-
   Redacts Personally Identifiable Information (PII) from local .mp4 screen recordings
-  100% offline using OpenCV frame streaming/sampling, RapidOCR (PaddleOCR ONNX, with
-  automatic CUDA GPU or CPU fallback) or Tesseract OCR (eng + chi_tra), Microsoft
+  100% offline using OpenCV frame streaming/sampling, RapidOCR v3+ (PP-OCRv5 ONNX,
+  unified Traditional/Simplified Chinese + English, cross-platform CPU or CUDA GPU with
+  legacy rapidocr-onnxruntime fallback) or Tesseract OCR (eng + chi_tra), Microsoft
   Presidio (built-in + OCR-tolerant email/URL/phone patterns and Hong Kong/VTC student
   ID, Romanized name, and Chinese name recognizers), an optional in-process Gemma guard
   (Google ADK + LiteRT-LM), and FFmpeg (h264_nvenc with libx264 fallback). Use when the user asks
@@ -40,7 +41,8 @@ Before running redaction, verify and ensure every required dependency is install
    - If missing, install it (e.g., `winget install Gyan.FFmpeg`) and refresh `PATH`.
 
 3. **OCR Engine (`rapidocr` default, or `tesseract` fallback)**:
-   - `rapidocr-onnxruntime` is included in `requirements.txt` and works out of the box on **CPU-only** machines.
+   - `rapidocr>=3.0.0` (`PP-OCRv5`, unified Traditional/Simplified Chinese + English) and explicit `onnxruntime>=1.19.0` are included in `requirements.txt` and work out of the box on **CPU** across Windows, macOS, and Linux (x64 & ARM64). If `rapidocr` v3 is absent, the script automatically falls back to legacy `rapidocr-onnxruntime` (`PP-OCRv4`).
+   - On first run, `rapidocr` v3 performs a one-time download of the `PP-OCRv5` ONNX weights (~15 MB for `mobile`, ~165 MB for `server` — cached locally) so all subsequent runs stay 100% offline.
    - **Optional NVIDIA GPU acceleration**: First check whether an NVIDIA GPU and CUDA Toolkit are installed (`nvidia-smi` and `nvcc --version`). Based on the detected CUDA version:
      - **CUDA 12.x** (e.g., `12.6`):
        ```powershell
@@ -89,7 +91,8 @@ Before running redaction, verify and ensure every required dependency is install
 
    Also confirm any optional parameters the user wants:
    - `input_video`: Path to the target `.mp4` file.
-   - `--ocr-engine`: `rapidocr` (default, best for dense UI tables) or `tesseract`.
+   - `--ocr-engine`: `rapidocr` (default, `PP-OCRv5` with legacy `rapidocr-onnxruntime` fallback; best for dense UI tables) or `tesseract`.
+   - `--ocr-model`: RapidOCR `PP-OCRv5` model tier: `auto` (default: `server` on CUDA GPU, `mobile` on CPU / ARM64), `mobile`, or `server`.
    - `--gpu / --no-gpu`: Auto-uses NVIDIA CUDA + NVENC when available (default `--gpu`), with automatic CPU fallback if no GPU is present.
    - `--no-sample / --sample`: Processes every frame with static-frame reuse by default (`--no-sample`); pass `--sample --sample-fps 4.0` for faster keyframe sampling.
    - `--workers`: Parallel OCR workers (`0` = auto-tune, default).

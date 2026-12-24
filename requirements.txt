@@ -5,9 +5,12 @@ spacy>=3.7.0
 
 # Computer vision, OCR & image processing
 opencv-python-headless>=4.9.0
-# Default CPU-friendly RapidOCR (for optional NVIDIA CUDA GPU acceleration:
-#   pip uninstall -y onnxruntime && pip install "onnxruntime-gpu==1.22.0" nvidia-cudnn-cu12)
-rapidocr-onnxruntime>=1.4.0
+# Cross-platform RapidOCR v3+ (PP-OCRv5 unified Traditional/Simplified Chinese + English).
+# Uses CPU onnxruntime by default on Windows/macOS/Linux (x64 & ARM64); for optional
+# NVIDIA CUDA GPU acceleration, replace onnxruntime with onnxruntime-gpu:
+#   pip uninstall -y onnxruntime && pip install "onnxruntime-gpu>=1.19.0" nvidia-cudnn-cu12
+rapidocr>=3.0.0
+onnxruntime>=1.19.0
 pytesseract>=0.3.10
 Pillow>=10.0.0
 numpy>=1.26.0

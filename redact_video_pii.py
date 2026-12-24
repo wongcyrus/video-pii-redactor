@@ -446,10 +446,13 @@ def _extract_ocr_lines_timed(
     ocr_scale: float,
     ocr_engine: OcrEngine,
     use_cuda: bool,
+    ocr_model: str = "auto",
 ) -> tuple[list[tuple[str, list[OcrToken]]], int, int]:
     """Run extract_ocr_lines and return (lines, start_time_ns, end_time_ns)."""
     start_ns = time.time_ns()
-    lines = extract_ocr_lines(frame_bgr, ocr_lang, min_conf, ocr_scale, ocr_engine, use_cuda)
+    lines = extract_ocr_lines(
+        frame_bgr, ocr_lang, min_conf, ocr_scale, ocr_engine, use_cuda, ocr_model=ocr_model
+    )
     end_ns = time.time_ns()
     return lines, start_ns, end_ns
 
@@ -500,6 +503,22 @@ class RedactionMode(str, Enum):
 class OcrEngine(str, Enum):
     RAPIDOCR = "rapidocr"
     TESSERACT = "tesseract"
+
+
+class OcrModel(str, Enum):
+    AUTO = "auto"
+    MOBILE = "mobile"
+    SERVER = "server"
+
+
+def _resolve_ocr_model(ocr_model: OcrModel | str, use_cuda: bool) -> str:
+    """Resolve 'auto' to 'server' on CUDA GPU and 'mobile' on CPU / ARM64."""
+    val = ocr_model.value if isinstance(ocr_model, OcrModel) else str(ocr_model).lower()
+    if val == "auto":
+        return "server" if use_cuda else "mobile"
+    if val in ("mobile", "server"):
+        return val
+    return "server" if use_cuda else "mobile"
 
 
 class RedactionSegment(BaseModel):
@@ -1224,7 +1243,62 @@ def _configure_cuda_dll_paths() -> None:
         os.environ["PATH"] = os.pathsep.join(additions) + os.pathsep + existing_path
 
 
-def probe_rapidocr_cuda() -> bool:
+def _has_rapidocr_v3() -> bool:
+    """Return True if rapidocr v3+ (PP-OCRv5 API) is installed."""
+    try:
+        from rapidocr import (  # noqa: F401
+            EngineType,
+            LangDet,
+            LangRec,
+            ModelType,
+            OCRVersion,
+            RapidOCR,
+        )
+
+        return True
+    except ImportError:
+        return False
+
+
+def _build_rapidocr_v3(use_cuda: bool, resolved_model: str):
+    """Instantiate rapidocr v3+ configured for PP-OCRv5 (unified CJK + English)."""
+    from rapidocr import EngineType, LangDet, LangRec, ModelType, OCRVersion, RapidOCR
+
+    model_type = ModelType.SERVER if resolved_model == "server" else ModelType.MOBILE
+    params = {
+        "Global.log_level": "error",
+        "EngineConfig.onnxruntime.use_cuda": use_cuda,
+        "Det.engine_type": EngineType.ONNXRUNTIME,
+        "Det.lang_type": LangDet.CH,
+        "Det.model_type": model_type,
+        "Det.ocr_version": OCRVersion.PPOCRV5,
+        "Cls.engine_type": EngineType.ONNXRUNTIME,
+        "Rec.engine_type": EngineType.ONNXRUNTIME,
+        "Rec.lang_type": LangRec.CH,
+        "Rec.model_type": model_type,
+        "Rec.ocr_version": OCRVersion.PPOCRV5,
+    }
+    return RapidOCR(params=params)
+
+
+def _parse_rapidocr_output(result: object) -> list[tuple[object, str, float]]:
+    """Normalize both rapidocr v3 RapidOCROutput and legacy (raw_res, elapse) tuple."""
+    if hasattr(result, "boxes") and hasattr(result, "txts") and hasattr(result, "scores"):
+        boxes = getattr(result, "boxes", None)
+        txts = getattr(result, "txts", None)
+        scores = getattr(result, "scores", None)
+        if boxes is None or not txts or scores is None:
+            return []
+        return list(zip(boxes, txts, scores))
+    if isinstance(result, tuple) and len(result) >= 1:
+        raw_res = result[0]
+        if not raw_res:
+            return []
+        return [(box, text, conf) for box, text, conf in raw_res]
+    return []
+
+
+def probe_rapidocr_cuda(ocr_model: OcrModel | str = OcrModel.AUTO) -> bool:
     """
     Return True if onnxruntime CUDAExecutionProvider is available and works on
     the current GPU; otherwise return False so CPU fallback is used cleanly.
@@ -1236,6 +1310,21 @@ def probe_rapidocr_cuda() -> bool:
         ort.set_default_logger_severity(3)
         if "CUDAExecutionProvider" not in ort.get_available_providers():
             return False
+        if _has_rapidocr_v3():
+            resolved = _resolve_ocr_model(ocr_model, use_cuda=True)
+            test_ocr = _build_rapidocr_v3(use_cuda=True, resolved_model=resolved)
+            # rapidocr v3 lazily initializes text_det; trigger load + tiny run to verify cuDNN/CUDA
+            load_det = getattr(test_ocr, "_load_det_model", None)
+            if callable(load_det):
+                load_det()
+            det_comp = getattr(test_ocr, "text_det", None)
+            det_wrap = getattr(det_comp, "session", None)
+            ort_sess = getattr(det_wrap, "session", None)
+            if ort_sess is not None and "CUDAExecutionProvider" not in ort_sess.get_providers():
+                return False
+            if callable(det_comp):
+                det_comp(np.zeros((64, 64, 3), dtype=np.uint8))
+            return True
         from rapidocr_onnxruntime import RapidOCR
 
         test_ocr = RapidOCR(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True)
@@ -1249,13 +1338,14 @@ def probe_rapidocr_cuda() -> bool:
         return False
 
 
-def _get_rapidocr(use_cuda: bool = False):
-    """Return a per-thread RapidOCR instance for thread-safe parallel inference."""
+def _get_rapidocr(use_cuda: bool = False, resolved_model: str = "mobile"):
+    """Return a per-thread RapidOCR instance keyed by (use_cuda, resolved_model)."""
     if use_cuda:
         _configure_cuda_dll_paths()
+    key = (use_cuda, resolved_model)
     inst = getattr(_rapidocr_local, "engine", None)
-    inst_cuda = getattr(_rapidocr_local, "use_cuda", None)
-    if inst is None or inst_cuda != use_cuda:
+    inst_key = getattr(_rapidocr_local, "cache_key", None)
+    if inst is None or inst_key != key:
         if use_cuda:
             try:
                 import onnxruntime as ort
@@ -1263,15 +1353,18 @@ def _get_rapidocr(use_cuda: bool = False):
                 ort.set_default_logger_severity(3)
             except Exception:
                 pass
-        from rapidocr_onnxruntime import RapidOCR
+        if _has_rapidocr_v3():
+            inst = _build_rapidocr_v3(use_cuda=use_cuda, resolved_model=resolved_model)
+        else:
+            from rapidocr_onnxruntime import RapidOCR
 
-        inst = RapidOCR(
-            det_use_cuda=use_cuda,
-            cls_use_cuda=use_cuda,
-            rec_use_cuda=use_cuda,
-        )
+            inst = RapidOCR(
+                det_use_cuda=use_cuda,
+                cls_use_cuda=use_cuda,
+                rec_use_cuda=use_cuda,
+            )
         _rapidocr_local.engine = inst
-        _rapidocr_local.use_cuda = use_cuda
+        _rapidocr_local.cache_key = key
     return inst
 
 
@@ -1280,10 +1373,11 @@ def extract_ocr_lines_rapidocr(
     min_score: float = 0.5,
     ocr_scale: float = 1.0,
     use_cuda: bool = False,
+    ocr_model: OcrModel | str = OcrModel.AUTO,
 ) -> list[tuple[str, list[OcrToken]]]:
     """
-    Run local RapidOCR (PaddleOCR ONNX) on a BGR frame and group detected boxes
-    by visual row so table columns share line context for Presidio recognizers.
+    Run local RapidOCR (PP-OCRv5 via rapidocr v3+, or legacy PP-OCRv4 fallback) on a
+    BGR frame and group detected boxes by visual row for Presidio line context.
     """
     if ocr_scale > 1.0:
         scaled_bgr = cv2.resize(
@@ -1292,14 +1386,15 @@ def extract_ocr_lines_rapidocr(
     else:
         scaled_bgr = frame_bgr
 
-    ocr = _get_rapidocr(use_cuda=use_cuda)
-    raw_res, _ = ocr(scaled_bgr)
-    if not raw_res:
+    resolved_model = _resolve_ocr_model(ocr_model, use_cuda=use_cuda)
+    ocr = _get_rapidocr(use_cuda=use_cuda, resolved_model=resolved_model)
+    entries = _parse_rapidocr_output(ocr(scaled_bgr))
+    if not entries:
         return []
 
     inv_scale = 1.0 / max(ocr_scale, 1.0)
     items: list[tuple[str, int, int, int, int, float]] = []
-    for box, text, conf in raw_res:
+    for box, text, conf in entries:
         txt = (text or "").strip()
         if not txt or float(conf) < min_score:
             continue
@@ -1377,6 +1472,7 @@ def extract_ocr_lines(
     ocr_scale: float = 2.0,
     ocr_engine: OcrEngine = OcrEngine.RAPIDOCR,
     use_cuda: bool = False,
+    ocr_model: OcrModel | str = OcrModel.AUTO,
 ) -> list[tuple[str, list[OcrToken]]]:
     """
     Run local OCR (RapidOCR or Tesseract) on a BGR frame and group tokens by visual line.
@@ -1384,7 +1480,7 @@ def extract_ocr_lines(
     """
     if ocr_engine == OcrEngine.RAPIDOCR:
         return extract_ocr_lines_rapidocr(
-            frame_bgr, ocr_scale=ocr_scale, use_cuda=use_cuda
+            frame_bgr, ocr_scale=ocr_scale, use_cuda=use_cuda, ocr_model=ocr_model
         )
     if ocr_scale > 1.0:
         scaled_bgr = cv2.resize(
@@ -2304,6 +2400,7 @@ def process_video_frames_parallel(
     llm_guard: Optional[LlmPiiGuard] = None,
     tracer: Optional[object] = None,
     static_refresh_frames: int = 120,
+    ocr_model: OcrModel | str = OcrModel.AUTO,
 ) -> tuple[list[RedactionSegment], dict[str, int], VideoMetadata]:
     """
     Stream frames from `video_path` (all frames when `no_sample=True`, or
@@ -2375,6 +2472,9 @@ def process_video_frames_parallel(
         "min_score": min_score,
         "ocr_lang": ocr_lang,
         "ocr_engine": ocr_engine.value,
+        "ocr_model": _resolve_ocr_model(ocr_model, use_cuda=use_cuda)
+        if ocr_engine == OcrEngine.RAPIDOCR
+        else "default",
         "ocr_scale": ocr_scale,
         "entities": entities,
         "detector_version": DETECTOR_VERSION,
@@ -2594,6 +2694,7 @@ def process_video_frames_parallel(
                             ocr_scale,
                             ocr_engine,
                             use_cuda,
+                            _resolve_ocr_model(ocr_model, use_cuda=use_cuda),
                         )
                         in_flight[fut] = (
                             frame_idx,
@@ -3221,7 +3322,13 @@ def main(
         OcrEngine.RAPIDOCR,
         "--ocr-engine",
         case_sensitive=False,
-        help="OCR engine: 'rapidocr' (PaddleOCR ONNX, best for UI tables) or 'tesseract'.",
+        help="OCR engine: 'rapidocr' (PP-OCRv5 ONNX, best for UI tables) or 'tesseract'.",
+    ),
+    ocr_model: OcrModel = typer.Option(
+        OcrModel.AUTO,
+        "--ocr-model",
+        case_sensitive=False,
+        help="RapidOCR PP-OCRv5 model variant: 'auto' (server on GPU, mobile on CPU), 'mobile', or 'server'.",
     ),
     ocr_scale: Optional[float] = typer.Option(
         None,
@@ -3386,13 +3493,21 @@ def main(
                 else:
                     if ocr_engine == OcrEngine.TESSERACT:
                         ocr_lang = configure_tesseract()
+                        preflight_span.set_attribute("ocr_model", "tesseract")
                         console.print(f"[bold]OCR Engine:[/bold] tesseract ({ocr_lang})")
                     else:
                         ocr_lang = "ch+en"
-                        rapidocr_cuda = probe_rapidocr_cuda() if use_gpu else False
+                        rapidocr_cuda = probe_rapidocr_cuda(ocr_model=ocr_model) if use_gpu else False
+                        resolved_ocr_model = _resolve_ocr_model(ocr_model, use_cuda=rapidocr_cuda)
                         accel_label = "GPU CUDA" if rapidocr_cuda else "CPU"
+                        if _has_rapidocr_v3():
+                            model_label = f"PP-OCRv5 {resolved_ocr_model}"
+                            preflight_span.set_attribute("ocr_model", f"pp-ocrv5-{resolved_ocr_model}")
+                        else:
+                            model_label = "PP-OCRv4 legacy"
+                            preflight_span.set_attribute("ocr_model", "pp-ocrv4-legacy")
                         console.print(
-                            f"[bold]OCR Engine:[/bold] rapidocr ({ocr_lang}, {accel_label})"
+                            f"[bold]OCR Engine:[/bold] rapidocr ({model_label}, {ocr_lang}, {accel_label})"
                         )
                     preflight_span.set_attribute("ocr_engine", ocr_engine.value)
                     preflight_span.set_attribute("ocr_lang", ocr_lang)
@@ -3478,6 +3593,7 @@ def main(
                         llm_guard=guard,
                         tracer=tracer,
                         static_refresh_frames=static_refresh_frames,
+                        ocr_model=ocr_model,
                     )
                     metadata.output_file = str(output_video)
                 finally:
