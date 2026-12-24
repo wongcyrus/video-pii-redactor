@@ -109,12 +109,12 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - **`Gemma 4 E2B audio PII filter`** (`audio`, `--redact-audio`): ~2.6 GB LiteRT-LM native audio (zero Whisper needed; Python 3.11–3.12, auto GPU/CPU), surgical mute/bleep of spoken PII — measures init time, `ms / 3s chunk`, real-time speed factor, and `~70% speech est.` / `100% continuous speech` ETAs.
    - **Skip benchmark**: Proceed directly to Step 3 without local benchmark numbers (explicit exception allowing Step 3 to list all installed models).
 
-2. **Run Instant 3-Frame Seek Benchmark** (unless the user skipped benchmarking):
-   Reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) and, when `audio` is selected, three `3.0s` audio chunks (`15%`, `50%`, `85%`) — **zero full-video/audio scan**, zero raw PII or transcript logged, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
+2. **Run Instant Cached / 3-Frame Seek Benchmark** (unless the user skipped benchmarking):
+   Checks the **per-machine hardware benchmark cache** first (keyed by GPU/CPU + resolution bucket, zero PII or video paths stored). On a cache hit, **zero frames are decoded and zero models are loaded** — instant ETAs are printed from video header metadata alone (`< 0.2s` lookup; pass `--refresh-benchmark` to re-measure). On a cache miss, reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) and, when `audio` is selected, three `3.0s` audio chunks (`15%`, `50%`, `85%`) — **zero full-video/audio scan**, zero raw PII or transcript logged, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
    ```powershell
    python redact_video_pii.py "<input_video.mp4>" --benchmark --benchmark-models "<selected>"
    ```
-   *(Valid tokens: `v5-mobile`, `v5-server`, `tesseract`, `llm-guard`, `audio`, `vlm`. Omitting `--benchmark-models` defaults to `"v5-mobile,v5-server,llm-guard"` and gracefully skips `llm-guard` if `google-adk`/`litert-lm`/the model is not installed.)*
+   *(Valid tokens: `v5-mobile`, `v5-server`, `tesseract`, `llm-guard`, `audio`, `vlm`. Omitting `--benchmark-models` defaults to **all 5 Phase 1 models**: `"v5-mobile,v5-server,tesseract,llm-guard,audio"`, gracefully skipping any optional model not installed. Pass `--refresh-benchmark` to bypass the local cache.)*
    Present the measured `ms/frame` and honest OCR ETA columns (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames worst-case`), plus the **Local Gemma 4 Text Guard** ETA table (`init time`, `ms/batch`, `ms/unique line`, and `50 / 150 / 500 / 1,000` unique-line ETAs) if `llm-guard` was benchmarked, and the **Local Gemma 4 Audio PII** ETA table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, and `100% continuous speech` ETAs) if `audio` was benchmarked.
 
 3. **Ask User to Pick Final OCR Model, Sampling & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
@@ -163,7 +163,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - **Done (Automated Only)** *(skip visual QA)*
 
 6. **Run Local Gemma 4 Vision Verification** *(if **Local Gemma 4 Vision** or **Both**)*:
-   - **Always** run the instant 3-frame VLM seek benchmark directly on `<name>_redacted.mp4` first (zero full-video scan):
+   - **Always** run the instant VLM benchmark directly on `<name>_redacted.mp4` first (uses the per-machine hardware benchmark cache for instant `< 0.2s` lookup when already measured, or seeks 3 frames on a cache miss — pass `--refresh-benchmark` to re-measure):
      ```powershell
      python redact_video_pii.py "<name>_redacted.mp4" --benchmark --benchmark-models "vlm"
      ```

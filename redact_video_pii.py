@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -4920,42 +4921,310 @@ def _instant_seek_sample_frames(
     return total_frames, fps, duration_sec, width, height, picks, sample_frames[:3]
 
 
+def _build_litert_multimodal_engine(
+    model_path: Path,
+    try_gpu: bool,
+    need_audio: bool,
+    need_vision: bool,
+):
+    """Open a single LiteRT-LM engine supporting requested audio and/or vision backends."""
+    if sys.version_info < (3, 11):
+        raise RuntimeError(
+            "--benchmark audio/vlm needs Python 3.11+ (required by litert-lm-api); "
+            f"this interpreter is {sys.version_info.major}.{sys.version_info.minor}."
+        )
+    try:
+        import litert_lm
+    except ImportError as exc:
+        raise RuntimeError(
+            "--benchmark audio/vlm needs LiteRT-LM. Install once with:\n"
+            "  python -m pip install google-adk litert-lm-api litert-lm"
+        ) from exc
+
+    litert_lm.set_min_log_severity(litert_lm.LogSeverity.ERROR)
+    candidates: list[tuple[str, object, object, object]] = []
+    if try_gpu:
+        candidates.append(
+            (
+                "litert-lm (gpu/gpu)",
+                lambda: litert_lm.Backend.GPU(),
+                lambda: litert_lm.Backend.GPU(),
+                lambda: litert_lm.Backend.GPU(),
+            )
+        )
+        if need_audio:
+            candidates.append(
+                (
+                    "litert-lm (gpu/cpu)",
+                    lambda: litert_lm.Backend.GPU(),
+                    lambda: litert_lm.Backend.CPU(),
+                    lambda: litert_lm.Backend.GPU(),
+                )
+            )
+    candidates.append(
+        (
+            "litert-lm (cpu/cpu)",
+            lambda: litert_lm.Backend.CPU(),
+            lambda: litert_lm.Backend.CPU(),
+            lambda: litert_lm.Backend.CPU(),
+        )
+    )
+
+    last_exc: Optional[Exception] = None
+    for label, text_be, audio_be, vision_be in candidates:
+        engine = None
+        try:
+            kwargs: dict[str, object] = {"backend": text_be()}
+            if need_audio:
+                kwargs["audio_backend"] = audio_be()
+            if need_vision:
+                kwargs["vision_backend"] = vision_be()
+                kwargs["max_num_images"] = 1
+            engine = litert_lm.Engine(str(model_path), **kwargs)
+            return engine, label, litert_lm
+        except (ValueError, TypeError):
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+    raise RuntimeError(f"Failed to initialize LiteRT-LM multimodal engine: {last_exc}")
+
+
+DEFAULT_BENCHMARK_MODELS: tuple[str, ...] = (
+    "v5-mobile",
+    "v5-server",
+    "tesseract",
+    "llm-guard",
+    "audio",
+)
+_BENCHMARK_CACHE_SCHEMA = 1
+_GPU_NAME_CACHE: dict[bool, str] = {}
+
+
+def _benchmark_cache_path() -> Path:
+    """Return the per-machine JSON cache path for hardware benchmark timings."""
+    override = os.environ.get("VIDEO_PII_BENCHMARK_CACHE", "").strip()
+    if override:
+        return Path(override)
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+        return base / "video-pii-redactor" / "hardware_benchmark.json"
+    return Path.home() / ".cache" / "video-pii-redactor" / "hardware_benchmark.json"
+
+
+def _detect_gpu_name(use_gpu: bool) -> str:
+    """Return detected GPU name (cached once per process) or 'cpu-only'."""
+    if use_gpu in _GPU_NAME_CACHE:
+        return _GPU_NAME_CACHE[use_gpu]
+    if not use_gpu or shutil.which("nvidia-smi") is None:
+        _GPU_NAME_CACHE[use_gpu] = "cpu-only"
+        return "cpu-only"
+    name = "gpu-unknown"
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode == 0:
+            lines = (proc.stdout or "").strip().splitlines()
+            if lines and lines[0].strip():
+                name = lines[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _GPU_NAME_CACHE[use_gpu] = name
+    return name
+
+
+def _hardware_profile_key(
+    use_gpu: bool,
+    width: int,
+    height: int,
+    llm_guard_model: str,
+    *,
+    resolution_independent: bool = False,
+) -> str:
+    """Build a privacy-safe hardware fingerprint key (no video paths or PII)."""
+    model_label = (
+        Path(llm_guard_model).name
+        if ("/" in llm_guard_model or "\\" in llm_guard_model)
+        else llm_guard_model
+    )
+    res_bucket = "any" if resolution_independent else f"{width}x{height}"
+    rapid_tier = "v3" if _has_rapidocr_v3() else "v4"
+    gpu_mode = "gpu" if use_gpu else "cpu"
+    gpu_name = _detect_gpu_name(use_gpu)
+    return "|".join(
+        [
+            f"arch={platform.machine() or 'unknown'}",
+            f"cpus={os.cpu_count() or 0}",
+            f"mode={gpu_mode}",
+            f"gpu={gpu_name}",
+            f"res={res_bucket}",
+            f"det=v{DETECTOR_VERSION}",
+            f"ocr={rapid_tier}",
+            f"llm={model_label}",
+        ]
+    )
+
+
+def _load_benchmark_cache(cache_path: Path) -> dict[str, object]:
+    """Load the per-machine hardware benchmark JSON cache safely."""
+    try:
+        if cache_path.is_file():
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("schema_version") == _BENCHMARK_CACHE_SCHEMA
+                and isinstance(data.get("entries"), dict)
+            ):
+                return data
+    except (OSError, json.JSONDecodeError, ValueError):
+        pass
+    return {"schema_version": _BENCHMARK_CACHE_SCHEMA, "entries": {}}
+
+
+def _save_benchmark_cache(cache_path: Path, data: dict[str, object]) -> None:
+    """Atomically write the per-machine hardware benchmark JSON cache."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".hw_bench_", suffix=".tmp", dir=str(cache_path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_video_header(video_path: Path) -> tuple[int, float, float, int, int]:
+    """Read video header metadata only without decoding any frames."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video file: {video_path}")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if fps <= 0:
+            fps = 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        duration_sec = total_frames / fps if total_frames > 0 else 0.0
+    finally:
+        cap.release()
+    return total_frames, fps, duration_sec, width, height
+
+
 def run_hardware_benchmark(
     video_path: Path,
     models_arg: Optional[str] = None,
     use_gpu: bool = True,
     llm_guard_model: str = LLM_GUARD_DEFAULT_MODEL,
+    refresh_benchmark: bool = False,
 ) -> None:
     """
-    Instant-seek hardware benchmark: reads header metadata + 3 evenly spaced frames
-    (1 warm-up + 2 timed, zero full-video decode!) and prints privacy-safe Rich ETA
-    tables without creating or modifying any redacted video or audit report.
+    Instant-seek hardware benchmark with per-machine caching: reads video header
+    metadata first (< 50ms) and only seeks 3 frames / 3 audio chunks for cache
+    misses. Prints privacy-safe Rich ETA tables without creating or modifying
+    any redacted video or audit report.
     """
-    total_frames, fps, duration_sec, width, height, picks, sample_frames = (
-        _instant_seek_sample_frames(video_path)
-    )
+    total_frames, fps, duration_sec, width, height = _read_video_header(video_path)
 
     if models_arg:
-        requested = [m.strip().lower() for m in models_arg.split(",") if m.strip()]
+        requested = list(
+            dict.fromkeys(m.strip().lower() for m in models_arg.split(",") if m.strip())
+        )
     else:
-        requested = ["v5-mobile", "v5-server", "llm-guard"]
+        requested = list(DEFAULT_BENCHMARK_MODELS)
 
     has_v3 = _has_rapidocr_v3()
-    cuda_ok = (
-        probe_rapidocr_cuda()
-        if (use_gpu and any(m in ("v5-mobile", "v5-server") for m in requested))
-        else False
-    )
+    cache_path = _benchmark_cache_path()
+    cache_data = _load_benchmark_cache(cache_path)
+    cache_entries = cache_data["entries"]
+    assert isinstance(cache_entries, dict)
 
+    profile_keys: dict[str, str] = {}
+    cached_results: dict[str, dict[str, object]] = {}
+    cache_misses: list[str] = []
+    for name in requested:
+        res_indep = name in ("llm-guard", "audio")
+        pkey = _hardware_profile_key(
+            use_gpu=use_gpu,
+            width=width,
+            height=height,
+            llm_guard_model=llm_guard_model,
+            resolution_independent=res_indep,
+        )
+        profile_keys[name] = pkey
+        bucket = cache_entries.get(pkey)
+        if not refresh_benchmark and isinstance(bucket, dict) and isinstance(bucket.get(name), dict):
+            cached_results[name] = dict(bucket[name])
+        else:
+            cache_misses.append(name)
+
+    def _store_cache(name: str, entry: dict[str, object]) -> None:
+        pkey = profile_keys[name]
+        bucket = cache_entries.get(pkey)
+        if not isinstance(bucket, dict):
+            bucket = {}
+            cache_entries[pkey] = bucket
+        bucket[name] = entry
+
+    cache_dirty = False
+    picks: list[int] = []
+    sample_frames: list[np.ndarray] = []
+    need_frame_seek = any(
+        m in ("v5-mobile", "v5-server", "tesseract", "llm-guard", "vlm")
+        for m in cache_misses
+    )
+    if need_frame_seek:
+        total_frames, fps, duration_sec, width, height, picks, sample_frames = (
+            _instant_seek_sample_frames(video_path)
+        )
+
+    need_cuda_probe = use_gpu and any(
+        m in ("v5-mobile", "v5-server", "llm-guard") for m in cache_misses
+    )
+    cuda_ok = probe_rapidocr_cuda() if need_cuda_probe else False
+
+    seek_desc = (
+        f"seeked 3 frames: {picks}" if need_frame_seek else "cache hit (0 frames decoded)"
+    )
     console.print(
         f"[bold]Video Header:[/bold] {video_path.name} | {width}x{height} | "
-        f"{duration_sec:.2f}s ({total_frames:,} frames @ {fps:.2f} fps) | "
-        f"seeked 3 frames: {picks}"
+        f"{duration_sec:.2f}s ({total_frames:,} frames @ {fps:.2f} fps) | {seek_desc}"
     )
-    console.print(
-        f"[bold]Hardware Probe:[/bold] RapidOCR={'v3 (PP-OCRv5)' if has_v3 else 'v4 legacy'} | "
-        f"CUDA={'enabled' if cuda_ok else 'CPU'} | requested={', '.join(requested)}"
-    )
+    if not cache_misses:
+        console.print(
+            "[bold green]Hardware Benchmark:[/bold green] loaded from local cache "
+            "(pass --refresh-benchmark to re-measure)"
+        )
+    else:
+        cuda_label = (
+            "enabled" if cuda_ok else ("CPU" if need_cuda_probe else ("auto" if use_gpu else "CPU"))
+        )
+        console.print(
+            f"[bold]Hardware Probe:[/bold] RapidOCR={'v3 (PP-OCRv5)' if has_v3 else 'v4 legacy'} | "
+            f"CUDA={cuda_label} | requested={', '.join(requested)} | "
+            f"cached={len(cached_results)} | measuring={len(cache_misses)}"
+        )
 
     f_05fps = max(1, int(round(duration_sec * 0.5)))
     f_1fps = max(1, int(round(duration_sec * 1.0)))
@@ -4975,8 +5244,23 @@ def run_hardware_benchmark(
 
     for name in requested:
         if name in ("v5-mobile", "v5-server"):
+            if name in cached_results:
+                rec = cached_results[name]
+                avg_s = float(rec["avg_s"])
+                ocr_table.add_row(
+                    str(rec.get("label", name)),
+                    f"{rec.get('backend', 'CPU')} (cached)",
+                    f"{avg_s * 1000.0:.1f}",
+                    _estimate_eta_str(f_1fps, avg_s),
+                    _estimate_eta_str(f_2fps, avg_s),
+                    _estimate_eta_str(f_est_15, avg_s),
+                    _estimate_eta_str(total_frames, avg_s),
+                )
+                ocr_rows += 1
+                continue
             tier = "mobile" if name == "v5-mobile" else "server"
             backend_label = "GPU CUDA" if cuda_ok else "CPU"
+            model_label = f"PP-OCRv5 {tier}" if has_v3 else f"PP-OCRv4 legacy ({tier})"
             try:
                 engine = (
                     _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model=tier)
@@ -4998,8 +5282,17 @@ def run_hardware_benchmark(
                             str(t).strip() for _, t, _ in entries if str(t).strip()
                         )
                 avg_s = sum(times) / len(times)
+                _store_cache(
+                    name,
+                    {
+                        "label": model_label,
+                        "backend": backend_label,
+                        "avg_s": round(avg_s, 6),
+                    },
+                )
+                cache_dirty = True
                 ocr_table.add_row(
-                    f"PP-OCRv5 {tier}" if has_v3 else f"PP-OCRv4 legacy ({tier})",
+                    model_label,
                     backend_label,
                     f"{avg_s * 1000.0:.1f}",
                     _estimate_eta_str(f_1fps, avg_s),
@@ -5012,21 +5305,49 @@ def run_hardware_benchmark(
                 ocr_table.add_row(name, f"error: {type(exc).__name__}", "-", "-", "-", "-", "-")
                 ocr_rows += 1
         elif name == "tesseract":
+            if name in cached_results:
+                rec = cached_results[name]
+                avg_s = float(rec["avg_s"])
+                ocr_table.add_row(
+                    str(rec.get("label", "tesseract")),
+                    f"{rec.get('backend', 'CPU')} (cached)",
+                    f"{avg_s * 1000.0:.1f}",
+                    _estimate_eta_str(f_1fps, avg_s),
+                    _estimate_eta_str(f_2fps, avg_s),
+                    _estimate_eta_str(f_est_15, avg_s),
+                    _estimate_eta_str(total_frames, avg_s),
+                )
+                ocr_rows += 1
+                continue
             if shutil.which("tesseract") is None:
                 ocr_table.add_row("tesseract", "not installed", "-", "-", "-", "-", "-")
                 ocr_rows += 1
                 continue
             try:
                 t_lang = configure_tesseract()
-                extract_ocr_lines(sample_frames[0], t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT)
+                model_label = f"tesseract ({t_lang})"
+                extract_ocr_lines(
+                    sample_frames[0], t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT
+                )
                 times = []
                 for frm in sample_frames[1:3]:
                     t0 = time.monotonic()
-                    extract_ocr_lines(frm, t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT)
+                    extract_ocr_lines(
+                        frm, t_lang, ocr_scale=2.0, ocr_engine=OcrEngine.TESSERACT
+                    )
                     times.append(time.monotonic() - t0)
                 avg_s = sum(times) / len(times)
+                _store_cache(
+                    name,
+                    {
+                        "label": model_label,
+                        "backend": "CPU",
+                        "avg_s": round(avg_s, 6),
+                    },
+                )
+                cache_dirty = True
                 ocr_table.add_row(
-                    f"tesseract ({t_lang})",
+                    model_label,
                     "CPU",
                     f"{avg_s * 1000.0:.1f}",
                     _estimate_eta_str(f_1fps, avg_s),
@@ -5036,62 +5357,27 @@ def run_hardware_benchmark(
                 )
                 ocr_rows += 1
             except Exception as exc:
-                ocr_table.add_row("tesseract", f"error: {type(exc).__name__}", "-", "-", "-", "-", "-")
+                ocr_table.add_row(
+                    "tesseract", f"error: {type(exc).__name__}", "-", "-", "-", "-", "-"
+                )
                 ocr_rows += 1
 
     if ocr_rows:
         console.print(ocr_table)
 
     if "llm-guard" in requested:
-        guard = None
-        try:
-            # Reuse OCR lines from the 3 seeked frames when available; otherwise extract
-            # quickly with RapidOCR mobile/legacy so --benchmark-models llm-guard works standalone.
-            if not captured_ocr_lines:
-                try:
-                    probe_engine = (
-                        _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model="mobile")
-                        if has_v3
-                        else _get_rapidocr(use_cuda=cuda_ok, resolved_model="mobile")
-                    )
-                    for frm in sample_frames[:3]:
-                        for _, txt, _ in _parse_rapidocr_output(probe_engine(frm)):
-                            clean_txt = str(txt).strip()
-                            if clean_txt:
-                                captured_ocr_lines.append(clean_txt)
-                except Exception:
-                    pass
-
-            unique_sample_lines = list(dict.fromkeys(captured_ocr_lines))
-            sample_unique_count = len(unique_sample_lines)
-            # Ensure 3 distinct 16-line batches (48 unique lines) so _cache never short-circuits
-            batch_pool = list(unique_sample_lines[:48])
-            pad_idx = 1
-            while len(batch_pool) < 48:
-                synth = f"Dashboard menu item {pad_idx}: status ready"
-                if synth not in batch_pool:
-                    batch_pool.append(synth)
-                pad_idx += 1
-            batch_0 = batch_pool[0:16]
-            batch_1 = batch_pool[16:32]
-            batch_2 = batch_pool[32:48]
-
-            t_init = time.monotonic()
-            guard = LlmPiiGuard(model=llm_guard_model, try_gpu=use_gpu)
-            init_s = time.monotonic() - t_init
-
-            # 1 warm-up batch + 2 timed batches (zero raw text logged)
-            guard._check_batch(batch_0)
-            guard_times: list[float] = []
-            for b in (batch_1, batch_2):
-                t_b = time.monotonic()
-                guard._check_batch(b)
-                guard_times.append(time.monotonic() - t_b)
-            avg_batch_s = sum(guard_times) / len(guard_times)
+        if "llm-guard" in cached_results:
+            rec = cached_results["llm-guard"]
+            init_s = float(rec["init_s"])
+            avg_batch_s = float(rec["avg_batch_s"])
             avg_line_s = avg_batch_s / 16.0
-
+            guard_label = str(rec.get("model", llm_guard_model))
+            guard_backend = str(rec.get("backend", "cached"))
             guard_table = Table(
-                title=f"Local Gemma 4 Text Guard Benchmark (--llm-guard, {guard.model}, litert-lm ({guard.backend}))"
+                title=(
+                    f"Local Gemma 4 Text Guard Benchmark (--llm-guard, {guard_label}, "
+                    f"litert-lm ({guard_backend}), cached)"
+                )
             )
             guard_table.add_column("Workload (unique OCR lines)", style="bold")
             guard_table.add_column("Batches (16/batch)", justify="right")
@@ -5110,130 +5396,184 @@ def run_hardware_benchmark(
             console.print(guard_table)
             console.print(
                 f"[dim]Init: {init_s:.1f}s | {avg_batch_s * 1000.0:.0f} ms/batch (16 lines) = "
-                f"{avg_line_s * 1000.0:.1f} ms/unique line | Observed {sample_unique_count} "
-                "unique OCR lines across the 3 seeked frames (cache deduplicates repeated lines "
-                "globally across frames; no raw text logged).[/dim]"
+                f"{avg_line_s * 1000.0:.1f} ms/unique line (cached per-machine profile).[/dim]"
             )
-        except Exception as exc:
-            console.print(
-                f"[yellow]LLM Guard benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
-            )
-        finally:
-            if guard is not None:
-                try:
-                    guard.close()
-                except Exception:
-                    pass
-
-    if "audio" in requested:
-        audio_engine = None
-        audio_conv = None
-        try:
-            ffmpeg_exe = check_ffmpeg_available()
-            model_path = resolve_litert_model_path(llm_guard_model)
-            t_init = time.monotonic()
-            audio_engine, audio_runtime, lm_mod = _build_litert_audio_engine(
-                model_path, try_gpu=use_gpu
-            )
-            init_s = time.monotonic() - t_init
-
-            response_format = lm_mod.ResponseFormat.json(_AUDIO_PII_SCHEMA)
-            sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
-            kwargs: dict[str, object] = {
-                "system_message": _AUDIO_PII_SYSTEM,
-                "sampler_config": sampler,
-                "max_output_tokens": 128,
-            }
-            if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
-                lm_mod, "LiteRtLmConstraintProviderType"
-            ):
-                kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
-                    enable=True,
-                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
-                )
-            if hasattr(lm_mod, "ThinkingConfig"):
-                kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
-
-            starts = [
-                max(0.0, duration_sec * frac)
-                for frac in (0.15, 0.50, 0.85)
-            ]
-            wavs = [
-                _extract_audio_chunk_wav_bytes(video_path, ffmpeg_exe, st, 3.0)
-                for st in starts
-            ]
-
-            def _audio_msg(wav_bytes: bytes):
-                return lm_mod.Contents(
-                    [
-                        lm_mod.Content.AudioBytes(wav_bytes),
-                        lm_mod.Content.Text(
-                            "Inspect this audio clip for spoken PII. Reply with JSON only."
-                        ),
-                    ]
-                )
-
-            audio_conv = audio_engine.create_conversation(**kwargs)
-            audio_conv.send_message(_audio_msg(wavs[0]), response_format=response_format)
-            audio_times: list[float] = []
-            for w_bytes in wavs[1:3]:
-                t_a = time.monotonic()
-                audio_conv.send_message(_audio_msg(w_bytes), response_format=response_format)
-                audio_times.append(time.monotonic() - t_a)
-            avg_chunk_s = sum(audio_times) / len(audio_times)
-            rtf = 3.0 / max(avg_chunk_s, 1e-6)
-            chunks_70 = max(1, int(round((duration_sec * 0.70) / 3.0)))
-            chunks_100 = max(1, int(round(duration_sec / 3.0)))
-
-            audio_table = Table(
-                title=f"Local Gemma 4 Audio PII Benchmark (--redact-audio, {Path(model_path).parent.name}, {audio_runtime})"
-            )
-            audio_table.add_column("Speech Density", style="bold")
-            audio_table.add_column("3s Chunks", justify="right")
-            audio_table.add_column("Est. Audio PII Time (incl. init)", justify="right")
-            audio_table.add_row(
-                "~70% speech density (est.)",
-                f"{chunks_70:,}",
-                _format_duration(init_s + chunks_70 * avg_chunk_s),
-            )
-            audio_table.add_row(
-                "100% continuous speech (worst-case)",
-                f"{chunks_100:,}",
-                _format_duration(init_s + chunks_100 * avg_chunk_s),
-            )
-            console.print(audio_table)
-            console.print(
-                f"[dim]Init: {init_s:.1f}s | Avg: {avg_chunk_s * 1000.0:.0f} ms / 3s chunk "
-                f"({rtf:.2f}x real-time) | Fast-seeked 3 chunks (no full-audio decode, no transcript logged).[/dim]"
-            )
-        except Exception as exc:
-            console.print(
-                f"[yellow]Audio PII benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
-            )
-        finally:
-            if audio_conv is not None:
-                try:
-                    audio_conv.close()
-                except Exception:
-                    pass
-            if audio_engine is not None:
-                try:
-                    audio_engine.close()
-                except Exception:
-                    pass
-
-    if "vlm" in requested:
-        try:
-            model_path = resolve_litert_model_path(llm_guard_model)
-            engine, runtime, lm_mod = _build_litert_vision_engine(model_path, try_gpu=use_gpu)
-            conv = None
+        else:
+            guard = None
             try:
-                response_format = lm_mod.ResponseFormat.json(_VLM_VERIFY_SCHEMA)
-                sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+                # Reuse OCR lines from the 3 seeked frames when available; otherwise extract
+                # quickly with RapidOCR mobile/legacy so --benchmark-models llm-guard works standalone.
+                if not captured_ocr_lines:
+                    try:
+                        probe_engine = (
+                            _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model="mobile")
+                            if has_v3
+                            else _get_rapidocr(use_cuda=cuda_ok, resolved_model="mobile")
+                        )
+                        for frm in sample_frames[:3]:
+                            for _, txt, _ in _parse_rapidocr_output(probe_engine(frm)):
+                                clean_txt = str(txt).strip()
+                                if clean_txt:
+                                    captured_ocr_lines.append(clean_txt)
+                    except Exception:
+                        pass
 
-                def _new_conv():
+                unique_sample_lines = list(dict.fromkeys(captured_ocr_lines))
+                sample_unique_count = len(unique_sample_lines)
+                # Ensure 3 distinct 16-line batches (48 unique lines) so _cache never short-circuits
+                batch_pool = list(unique_sample_lines[:48])
+                pad_idx = 1
+                while len(batch_pool) < 48:
+                    synth = f"Dashboard menu item {pad_idx}: status ready"
+                    if synth not in batch_pool:
+                        batch_pool.append(synth)
+                    pad_idx += 1
+                batch_0 = batch_pool[0:16]
+                batch_1 = batch_pool[16:32]
+                batch_2 = batch_pool[32:48]
+
+                t_init = time.monotonic()
+                guard = LlmPiiGuard(model=llm_guard_model, try_gpu=use_gpu)
+                init_s = time.monotonic() - t_init
+
+                # 1 warm-up batch + 2 timed batches (zero raw text logged)
+                guard._check_batch(batch_0)
+                guard_times: list[float] = []
+                for b in (batch_1, batch_2):
+                    t_b = time.monotonic()
+                    guard._check_batch(b)
+                    guard_times.append(time.monotonic() - t_b)
+                avg_batch_s = sum(guard_times) / len(guard_times)
+                avg_line_s = avg_batch_s / 16.0
+
+                _store_cache(
+                    "llm-guard",
+                    {
+                        "model": guard.model,
+                        "backend": guard.backend,
+                        "init_s": round(init_s, 6),
+                        "avg_batch_s": round(avg_batch_s, 6),
+                    },
+                )
+                cache_dirty = True
+
+                guard_table = Table(
+                    title=f"Local Gemma 4 Text Guard Benchmark (--llm-guard, {guard.model}, litert-lm ({guard.backend}))"
+                )
+                guard_table.add_column("Workload (unique OCR lines)", style="bold")
+                guard_table.add_column("Batches (16/batch)", justify="right")
+                guard_table.add_column("Est. Guard Time (incl. init)", justify="right")
+                for workload_label, batches in (
+                    ("50 unique lines (short clip ~30s)", 4),
+                    ("150 unique lines (typical 1-3 min)", 10),
+                    ("500 unique lines (long / multi-screen)", 32),
+                    ("1,000 unique lines (dense multi-portal)", 63),
+                ):
+                    guard_table.add_row(
+                        workload_label,
+                        f"{batches}",
+                        _format_duration(init_s + batches * avg_batch_s),
+                    )
+                console.print(guard_table)
+                console.print(
+                    f"[dim]Init: {init_s:.1f}s | {avg_batch_s * 1000.0:.0f} ms/batch (16 lines) = "
+                    f"{avg_line_s * 1000.0:.1f} ms/unique line | Observed {sample_unique_count} "
+                    "unique OCR lines across the 3 seeked frames (cache deduplicates repeated lines "
+                    "globally across frames; no raw text logged).[/dim]"
+                )
+            except Exception as exc:
+                console.print(
+                    f"[yellow]LLM Guard benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
+                )
+            finally:
+                if guard is not None:
+                    try:
+                        guard.close()
+                    except Exception:
+                        pass
+
+    need_audio_measure = "audio" in cache_misses
+    need_vlm_measure = "vlm" in cache_misses
+    shared_engine = None
+    shared_runtime = ""
+    shared_lm = None
+    shared_model_label = ""
+    shared_init_s = 0.0
+    if need_audio_measure and need_vlm_measure:
+        try:
+            model_path = resolve_litert_model_path(llm_guard_model)
+            shared_model_label = Path(model_path).parent.name
+            t_shared = time.monotonic()
+            shared_engine, shared_runtime, shared_lm = _build_litert_multimodal_engine(
+                model_path, try_gpu=use_gpu, need_audio=True, need_vision=True
+            )
+            shared_init_s = time.monotonic() - t_shared
+        except Exception as exc:
+            console.print(
+                f"[yellow]Shared Gemma 4 multimodal init failed ({type(exc).__name__}: {exc}); "
+                "falling back to per-task init.[/yellow]"
+            )
+            shared_engine = None
+
+    try:
+        if "audio" in requested:
+            if "audio" in cached_results:
+                rec = cached_results["audio"]
+                init_s = float(rec["init_s"])
+                avg_chunk_s = float(rec["avg_chunk_s"])
+                rtf = 3.0 / max(avg_chunk_s, 1e-6)
+                chunks_70 = max(1, int(round((duration_sec * 0.70) / 3.0)))
+                chunks_100 = max(1, int(round(duration_sec / 3.0)))
+                audio_table = Table(
+                    title=(
+                        f"Local Gemma 4 Audio PII Benchmark (--redact-audio, "
+                        f"{rec.get('model', llm_guard_model)}, {rec.get('runtime', 'cached')}, cached)"
+                    )
+                )
+                audio_table.add_column("Speech Density", style="bold")
+                audio_table.add_column("3s Chunks", justify="right")
+                audio_table.add_column("Est. Audio PII Time (incl. init)", justify="right")
+                audio_table.add_row(
+                    "~70% speech density (est.)",
+                    f"{chunks_70:,}",
+                    _format_duration(init_s + chunks_70 * avg_chunk_s),
+                )
+                audio_table.add_row(
+                    "100% continuous speech (worst-case)",
+                    f"{chunks_100:,}",
+                    _format_duration(init_s + chunks_100 * avg_chunk_s),
+                )
+                console.print(audio_table)
+                console.print(
+                    f"[dim]Init: {init_s:.1f}s | Avg: {avg_chunk_s * 1000.0:.0f} ms / 3s chunk "
+                    f"({rtf:.2f}x real-time) (cached per-machine profile).[/dim]"
+                )
+            else:
+                audio_engine = None
+                audio_owns_engine = False
+                audio_conv = None
+                try:
+                    ffmpeg_exe = check_ffmpeg_available()
+                    if shared_engine is not None:
+                        audio_engine = shared_engine
+                        audio_runtime = shared_runtime
+                        lm_mod = shared_lm
+                        model_label = shared_model_label
+                        init_s = shared_init_s
+                    else:
+                        model_path = resolve_litert_model_path(llm_guard_model)
+                        model_label = Path(model_path).parent.name
+                        t_init = time.monotonic()
+                        audio_engine, audio_runtime, lm_mod = _build_litert_audio_engine(
+                            model_path, try_gpu=use_gpu
+                        )
+                        audio_owns_engine = True
+                        init_s = time.monotonic() - t_init
+
+                    response_format = lm_mod.ResponseFormat.json(_AUDIO_PII_SCHEMA)
+                    sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
                     kwargs: dict[str, object] = {
-                        "system_message": _VLM_VERIFY_SYSTEM,
+                        "system_message": _AUDIO_PII_SYSTEM,
                         "sampler_config": sampler,
                         "max_output_tokens": 128,
                     }
@@ -5246,45 +5586,93 @@ def run_hardware_benchmark(
                         )
                     if hasattr(lm_mod, "ThinkingConfig"):
                         kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
-                    return engine.create_conversation(**kwargs)
 
-                pngs: list[bytes] = []
-                for frm in sample_frames[:3]:
-                    _, buf = cv2.imencode(".png", frm)
-                    pngs.append(buf.tobytes())
+                    starts = [max(0.0, duration_sec * frac) for frac in (0.15, 0.50, 0.85)]
+                    wavs = [
+                        _extract_audio_chunk_wav_bytes(video_path, ffmpeg_exe, st, 3.0)
+                        for st in starts
+                    ]
 
-                def _msg(png_bytes: bytes):
-                    return lm_mod.Contents(
-                        [
-                            lm_mod.Content.ImageBytes(png_bytes),
-                            lm_mod.Content.Text(
-                                "Inspect this frame for any visible unredacted PII. "
-                                "Reply with JSON only."
-                            ),
-                        ]
+                    def _audio_msg(wav_bytes: bytes):
+                        return lm_mod.Contents(
+                            [
+                                lm_mod.Content.AudioBytes(wav_bytes),
+                                lm_mod.Content.Text(
+                                    "Inspect this audio clip for spoken PII. Reply with JSON only."
+                                ),
+                            ]
+                        )
+
+                    audio_conv = audio_engine.create_conversation(**kwargs)
+                    audio_conv.send_message(_audio_msg(wavs[0]), response_format=response_format)
+                    audio_times: list[float] = []
+                    for w_bytes in wavs[1:3]:
+                        t_a = time.monotonic()
+                        audio_conv.send_message(_audio_msg(w_bytes), response_format=response_format)
+                        audio_times.append(time.monotonic() - t_a)
+                    avg_chunk_s = sum(audio_times) / len(audio_times)
+                    rtf = 3.0 / max(avg_chunk_s, 1e-6)
+                    chunks_70 = max(1, int(round((duration_sec * 0.70) / 3.0)))
+                    chunks_100 = max(1, int(round(duration_sec / 3.0)))
+
+                    _store_cache(
+                        "audio",
+                        {
+                            "model": model_label,
+                            "runtime": audio_runtime,
+                            "init_s": round(init_s, 6),
+                            "avg_chunk_s": round(avg_chunk_s, 6),
+                        },
                     )
+                    cache_dirty = True
 
-                # Warm-up (fresh conv)
-                with _new_conv() as c_warm:
-                    c_warm.send_message(_msg(pngs[0]), response_format=response_format)
+                    audio_table = Table(
+                        title=f"Local Gemma 4 Audio PII Benchmark (--redact-audio, {model_label}, {audio_runtime})"
+                    )
+                    audio_table.add_column("Speech Density", style="bold")
+                    audio_table.add_column("3s Chunks", justify="right")
+                    audio_table.add_column("Est. Audio PII Time (incl. init)", justify="right")
+                    audio_table.add_row(
+                        "~70% speech density (est.)",
+                        f"{chunks_70:,}",
+                        _format_duration(init_s + chunks_70 * avg_chunk_s),
+                    )
+                    audio_table.add_row(
+                        "100% continuous speech (worst-case)",
+                        f"{chunks_100:,}",
+                        _format_duration(init_s + chunks_100 * avg_chunk_s),
+                    )
+                    console.print(audio_table)
+                    console.print(
+                        f"[dim]Init: {init_s:.1f}s | Avg: {avg_chunk_s * 1000.0:.0f} ms / 3s chunk "
+                        f"({rtf:.2f}x real-time) | Fast-seeked 3 chunks (no full-audio decode, no transcript logged).[/dim]"
+                    )
+                except Exception as exc:
+                    console.print(
+                        f"[yellow]Audio PII benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
+                    )
+                finally:
+                    if audio_conv is not None:
+                        try:
+                            audio_conv.close()
+                        except Exception:
+                            pass
+                    if audio_owns_engine and audio_engine is not None:
+                        try:
+                            audio_engine.close()
+                        except Exception:
+                            pass
 
-                # 1 fresh-conv timing
-                t_fresh = time.monotonic()
-                with _new_conv() as c_fresh:
-                    c_fresh.send_message(_msg(pngs[1]), response_format=response_format)
-                fresh_s = time.monotonic() - t_fresh
-
-                # 2 reused-conv timings
-                conv = _new_conv()
-                reused_times: list[float] = []
-                for p_bytes in pngs[1:3]:
-                    t_r = time.monotonic()
-                    conv.send_message(_msg(p_bytes), response_format=response_format)
-                    reused_times.append(time.monotonic() - t_r)
-                reused_s = sum(reused_times) / len(reused_times)
-
+        if "vlm" in requested:
+            if "vlm" in cached_results:
+                rec = cached_results["vlm"]
+                reused_s = float(rec["reused_s"])
+                fresh_s = float(rec["fresh_s"])
                 vlm_table = Table(
-                    title=f"Local VLM Verifier Benchmark ({Path(model_path).parent.name}, {runtime})"
+                    title=(
+                        f"Local VLM Verifier Benchmark ({rec.get('model', llm_guard_model)}, "
+                        f"{rec.get('runtime', 'cached')}, cached)"
+                    )
                 )
                 vlm_table.add_column("Strategy", style="bold")
                 vlm_table.add_column("Frames", justify="right")
@@ -5306,20 +5694,148 @@ def run_hardware_benchmark(
                 console.print(vlm_table)
                 console.print(
                     "[dim]Note: 'keyframes' frame count depends on scene transitions in this video "
-                    "(not scanned during instant 3-frame benchmark).[/dim]"
+                    "(cached per-machine profile).[/dim]"
                 )
-            finally:
-                if conv is not None:
-                    try:
-                        conv.close()
-                    except Exception:
-                        pass
+            else:
+                engine = None
+                owns_engine = False
+                conv = None
                 try:
-                    engine.close()
-                except Exception:
-                    pass
-        except Exception as exc:
-            console.print(f"[yellow]VLM benchmark skipped:[/yellow] {type(exc).__name__}: {exc}")
+                    if shared_engine is not None:
+                        engine = shared_engine
+                        runtime = shared_runtime
+                        lm_mod = shared_lm
+                        model_label = shared_model_label
+                    else:
+                        model_path = resolve_litert_model_path(llm_guard_model)
+                        model_label = Path(model_path).parent.name
+                        engine, runtime, lm_mod = _build_litert_vision_engine(
+                            model_path, try_gpu=use_gpu
+                        )
+                        owns_engine = True
+
+                    response_format = lm_mod.ResponseFormat.json(_VLM_VERIFY_SCHEMA)
+                    sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+
+                    def _new_conv():
+                        kwargs: dict[str, object] = {
+                            "system_message": _VLM_VERIFY_SYSTEM,
+                            "sampler_config": sampler,
+                            "max_output_tokens": 128,
+                        }
+                        if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
+                            lm_mod, "LiteRtLmConstraintProviderType"
+                        ):
+                            kwargs["constrained_decoding_config"] = (
+                                lm_mod.ConstrainedDecodingConfig(
+                                    enable=True,
+                                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+                                )
+                            )
+                        if hasattr(lm_mod, "ThinkingConfig"):
+                            kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
+                        return engine.create_conversation(**kwargs)
+
+                    pngs: list[bytes] = []
+                    for frm in sample_frames[:3]:
+                        _, buf = cv2.imencode(".png", frm)
+                        pngs.append(buf.tobytes())
+
+                    def _msg(png_bytes: bytes):
+                        return lm_mod.Contents(
+                            [
+                                lm_mod.Content.ImageBytes(png_bytes),
+                                lm_mod.Content.Text(
+                                    "Inspect this frame for any visible unredacted PII. "
+                                    "Reply with JSON only."
+                                ),
+                            ]
+                        )
+
+                    # Warm-up (fresh conv)
+                    with _new_conv() as c_warm:
+                        c_warm.send_message(_msg(pngs[0]), response_format=response_format)
+
+                    # 1 fresh-conv timing
+                    t_fresh = time.monotonic()
+                    with _new_conv() as c_fresh:
+                        c_fresh.send_message(_msg(pngs[1]), response_format=response_format)
+                    fresh_s = time.monotonic() - t_fresh
+
+                    # 2 reused-conv timings
+                    conv = _new_conv()
+                    reused_times: list[float] = []
+                    for p_bytes in pngs[1:3]:
+                        t_r = time.monotonic()
+                        conv.send_message(_msg(p_bytes), response_format=response_format)
+                        reused_times.append(time.monotonic() - t_r)
+                    reused_s = sum(reused_times) / len(reused_times)
+
+                    _store_cache(
+                        "vlm",
+                        {
+                            "model": model_label,
+                            "runtime": runtime,
+                            "reused_s": round(reused_s, 6),
+                            "fresh_s": round(fresh_s, 6),
+                        },
+                    )
+                    cache_dirty = True
+
+                    vlm_table = Table(
+                        title=f"Local VLM Verifier Benchmark ({model_label}, {runtime})"
+                    )
+                    vlm_table.add_column("Strategy", style="bold")
+                    vlm_table.add_column("Frames", justify="right")
+                    vlm_table.add_column(f"Reused conv ({reused_s * 1000.0:.0f} ms/fr)", justify="right")
+                    vlm_table.add_column(f"Fresh conv ({fresh_s * 1000.0:.0f} ms/fr)", justify="right")
+                    for label, cnt in (
+                        ("0.5 FPS", f_05fps),
+                        ("1.0 FPS", f_1fps),
+                        ("2.0 FPS", f_2fps),
+                        ("~15% non-static (est.)", f_est_15),
+                        ("All frames", total_frames),
+                    ):
+                        vlm_table.add_row(
+                            label,
+                            f"{cnt:,}",
+                            _estimate_eta_str(cnt, reused_s),
+                            _estimate_eta_str(cnt, fresh_s),
+                        )
+                    console.print(vlm_table)
+                    console.print(
+                        "[dim]Note: 'keyframes' frame count depends on scene transitions in this video "
+                        "(not scanned during instant 3-frame benchmark).[/dim]"
+                    )
+                except Exception as exc:
+                    console.print(
+                        f"[yellow]VLM benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
+                    )
+                finally:
+                    if conv is not None:
+                        try:
+                            conv.close()
+                        except Exception:
+                            pass
+                    if owns_engine and engine is not None:
+                        try:
+                            engine.close()
+                        except Exception:
+                            pass
+    finally:
+        if shared_engine is not None:
+            try:
+                shared_engine.close()
+            except Exception:
+                pass
+
+    if cache_dirty:
+        try:
+            _save_benchmark_cache(cache_path, cache_data)
+        except OSError as exc:
+            console.print(
+                f"[yellow]Warning:[/yellow] could not write benchmark cache ({type(exc).__name__})."
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -5540,7 +6056,12 @@ def main(
     benchmark_models: Optional[str] = typer.Option(
         None,
         "--benchmark-models",
-        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,llm-guard,audio,vlm (defaults to v5-mobile,v5-server,llm-guard).",
+        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,llm-guard,audio,vlm (defaults to v5-mobile,v5-server,tesseract,llm-guard,audio).",
+    ),
+    refresh_benchmark: bool = typer.Option(
+        False,
+        "--refresh-benchmark",
+        help="Ignore cached per-machine hardware benchmark timings and re-measure from scratch.",
     ),
     redact_qr: bool = typer.Option(
         True,
@@ -5576,6 +6097,7 @@ def main(
             models_arg=benchmark_models,
             use_gpu=use_gpu,
             llm_guard_model=llm_guard_model,
+            refresh_benchmark=refresh_benchmark,
         )
         return
 

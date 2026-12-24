@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import sys
@@ -646,6 +647,7 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             "--vlm-verify-fps",
             "--benchmark",
             "--benchmark-models",
+            "--refresh-benchmark",
         ):
             self.assertIn(flag, help_res.output)
 
@@ -800,8 +802,10 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             clip = pathlib.Path(td) / "guard_bench.mp4"
+            cache_file = pathlib.Path(td) / "hw_cache.json"
             self._write_scene_clip(clip)
             with (
+                patch.dict(os.environ, {"VIDEO_PII_BENCHMARK_CACHE": str(cache_file)}),
                 patch.object(rvp, "LlmPiiGuard", FakeGuard),
                 patch.object(rvp, "_build_rapidocr_v3", return_value=lambda _img: None),
                 patch.object(rvp, "_parse_rapidocr_output", return_value=[]),
@@ -817,6 +821,149 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             self.assertIn("Local Gemma 4 Text Guard Benchmark", res.output)
             self.assertFalse((pathlib.Path(td) / "guard_bench_redacted.mp4").exists())
             self.assertFalse((pathlib.Path(td) / "guard_bench_redaction_report.json").exists())
+
+    def test_benchmark_cache_hit_and_refresh(self) -> None:
+        from types import SimpleNamespace
+        from typer.testing import CliRunner
+
+        self.assertEqual(
+            list(rvp.DEFAULT_BENCHMARK_MODELS),
+            ["v5-mobile", "v5-server", "tesseract", "llm-guard", "audio"],
+        )
+
+        runner = CliRunner()
+        counts = {"ocr": 0, "guard": 0, "audio": 0, "seek": 0}
+        real_seek = rvp._instant_seek_sample_frames
+
+        def _counting_seek(path):
+            counts["seek"] += 1
+            return real_seek(path)
+
+        class FakeGuard:
+            def __init__(self, model=None, try_gpu=False):
+                counts["guard"] += 1
+                self.model = "gemma-4-E2B-it"
+                self.backend = "gpu"
+
+            def _check_batch(self, batch):
+                pass
+
+            def close(self):
+                pass
+
+        class FakeConv:
+            def send_message(self, msg, response_format=None):
+                return {"content": [{"text": '{"has_pii": false, "categories": []}'}]}
+
+            def close(self):
+                pass
+
+        class FakeAudioEngine:
+            def create_conversation(self, **kwargs):
+                return FakeConv()
+
+            def close(self):
+                pass
+
+        fake_lm = SimpleNamespace(
+            ResponseFormat=SimpleNamespace(json=lambda s: s),
+            SamplerConfig=lambda **kw: kw,
+            ConstrainedDecodingConfig=lambda **kw: kw,
+            LiteRtLmConstraintProviderType=SimpleNamespace(LL_GUIDANCE="LL_GUIDANCE"),
+            ThinkingConfig=lambda **kw: kw,
+            Contents=lambda items: items,
+            Content=SimpleNamespace(AudioBytes=lambda b: b, Text=lambda t: t),
+        )
+
+        def _fake_ocr_engine(use_cuda=False, resolved_model="mobile"):
+            def _run(_img):
+                counts["ocr"] += 1
+                return None
+
+            return _run
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "secret_student_recording.mp4"
+            cache_file = pathlib.Path(td) / "hardware_benchmark.json"
+            self._write_scene_clip(clip)
+
+            with (
+                patch.dict(os.environ, {"VIDEO_PII_BENCHMARK_CACHE": str(cache_file)}),
+                patch.object(rvp, "_instant_seek_sample_frames", side_effect=_counting_seek),
+                patch.object(rvp, "probe_rapidocr_cuda", return_value=False),
+                patch.object(rvp, "_has_rapidocr_v3", return_value=True),
+                patch.object(rvp, "_build_rapidocr_v3", side_effect=_fake_ocr_engine),
+                patch.object(rvp, "_parse_rapidocr_output", return_value=[]),
+                patch.object(rvp.shutil, "which", return_value=None),
+                patch.object(rvp, "check_ffmpeg_available", return_value="ffmpeg"),
+                patch.object(rvp, "LlmPiiGuard", FakeGuard),
+                patch.object(
+                    rvp,
+                    "_build_litert_audio_engine",
+                    side_effect=lambda *a, **kw: (
+                        counts.__setitem__("audio", counts["audio"] + 1)
+                        or (FakeAudioEngine(), "litert-lm (gpu/gpu)", fake_lm)
+                    ),
+                ),
+                patch.object(
+                    rvp,
+                    "_extract_audio_chunk_wav_bytes",
+                    return_value=rvp._pcm16_to_wav_bytes(np.zeros(48000, dtype=np.int16)),
+                ),
+            ):
+                # Run 1: cache miss -> measures OCR + llm-guard + audio and writes cache
+                res1 = runner.invoke(
+                    rvp.app,
+                    [str(clip), "--benchmark", "--benchmark-models", "v5-mobile,llm-guard,audio"],
+                    env={"COLUMNS": "160"},
+                )
+                self.assertEqual(res1.exit_code, 0, res1.output)
+                self.assertTrue(cache_file.is_file())
+                raw_cache = cache_file.read_text(encoding="utf-8")
+                self.assertNotIn("secret_student_recording", raw_cache)
+                self.assertNotIn(str(clip), raw_cache)
+                self.assertEqual(counts["seek"], 1)
+                self.assertGreater(counts["ocr"], 0)
+                self.assertEqual(counts["guard"], 1)
+                self.assertEqual(counts["audio"], 1)
+
+                # Confirm resolution-independent keys for llm-guard & audio, bucketed for OCR
+                cache_json = json.loads(raw_cache)
+                keys = list(cache_json["entries"].keys())
+                self.assertTrue(any("res=320x180" in k for k in keys))
+                self.assertTrue(any("res=any" in k for k in keys))
+
+                # Run 2: cache hit -> zero frame seek, zero OCR/guard/audio calls
+                counts_before = dict(counts)
+                res2 = runner.invoke(
+                    rvp.app,
+                    [str(clip), "--benchmark", "--benchmark-models", "v5-mobile,llm-guard,audio"],
+                    env={"COLUMNS": "160"},
+                )
+                self.assertEqual(res2.exit_code, 0, res2.output)
+                self.assertIn("loaded from local cache", res2.output)
+                self.assertIn("OCR Model Benchmark", res2.output)
+                self.assertIn("Local Gemma 4 Text Guard Benchmark", res2.output)
+                self.assertIn("Local Gemma 4 Audio PII Benchmark", res2.output)
+                self.assertEqual(counts, counts_before)
+
+                # Run 3: --refresh-benchmark forces full re-measurement
+                res3 = runner.invoke(
+                    rvp.app,
+                    [
+                        str(clip),
+                        "--benchmark",
+                        "--benchmark-models",
+                        "v5-mobile,llm-guard,audio",
+                        "--refresh-benchmark",
+                    ],
+                    env={"COLUMNS": "160"},
+                )
+                self.assertEqual(res3.exit_code, 0, res3.output)
+                self.assertEqual(counts["seek"], counts_before["seek"] + 1)
+                self.assertGreater(counts["ocr"], counts_before["ocr"])
+                self.assertEqual(counts["guard"], counts_before["guard"] + 1)
+                self.assertEqual(counts["audio"], counts_before["audio"] + 1)
 
 
 class TestFiltergraphTimestampPrecision(unittest.TestCase):
@@ -1041,12 +1188,14 @@ class TestExpandedPiiRecognizers(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             clip = pathlib.Path(td) / "aud.mp4"
+            cache_file = pathlib.Path(td) / "hw_cache.json"
             fourcc = cv2.VideoWriter_fourcc(*"mp4v")
             vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (160, 90))
             for _ in range(10):
                 vw.write(np.zeros((90, 160, 3), dtype=np.uint8))
             vw.release()
             with (
+                patch.dict(os.environ, {"VIDEO_PII_BENCHMARK_CACHE": str(cache_file)}),
                 patch.object(
                     rvp,
                     "_build_litert_audio_engine",
