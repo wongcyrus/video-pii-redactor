@@ -6,10 +6,11 @@ description: >-
   unified Traditional/Simplified Chinese + English, cross-platform CPU or CUDA GPU with
   legacy rapidocr-onnxruntime fallback) or Tesseract OCR (eng + chi_tra), Microsoft
   Presidio (built-in + OCR-tolerant email/URL/phone patterns and Hong Kong/VTC student
-  ID, Romanized name, and Chinese name recognizers), an optional in-process Gemma guard
-  (Google ADK + LiteRT-LM), and FFmpeg (h264_nvenc with libx264 fallback). Use when the user asks
-  to redact or mask PII, student IDs, names, emails, or sensitive portal info in an
-  .mp4 video.
+  ID, Romanized name, and Chinese name recognizers), optional in-process Gemma 4 E2B
+  text guard (Google ADK + LiteRT-LM), native audio PII muting/bleeping (--redact-audio),
+  and local Vision verification (--vlm-verify), plus FFmpeg (h264_nvenc with libx264
+  fallback). Use when the user asks to redact or mask PII, student IDs, names, emails,
+  spoken PII, or sensitive portal info in an .mp4 video.
 ---
 
 # Video PII Redactor Skill
@@ -90,7 +91,7 @@ Before running redaction, verify and ensure every required dependency is install
 
 ## Procedure
 
-> **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **government IDs** (HKID w/ Mod-11, US SSN, Passport/Driver's License/National ID), **emails**, **phone numbers**, **credit cards / IBANs**, **API keys / secrets / tokens**, **non-loopback IP addresses**, **dates of birth** (label-gated), **street addresses**, **personal usernames**, **QR codes** (ON by default), and optional **faces** / **audio muting**. **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), UI dates/timestamps (e.g., `Tue 12/22/2026 2:33 PM`), loopback `127.0.0.1`, generic URLs, UI labels, or normal code/terminal output.
+> **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **government IDs** (HKID w/ Mod-11, US SSN, Passport/Driver's License/National ID), **emails**, **phone numbers**, **credit cards / IBANs**, **API keys / secrets / tokens**, **non-loopback IP addresses**, **dates of birth** (label-gated), **street addresses**, **personal usernames**, **QR codes** (ON by default), and optional **faces**, **surgical voice PII muting/bleeping** (`--redact-audio`, powered by Google LiteRT-LM + Gemma 4 E2B native audio — zero Whisper needed!), or **full audio stripping** (`--mute-audio`). **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), UI dates/timestamps (e.g., `Tue 12/22/2026 2:33 PM`), loopback `127.0.0.1`, generic URLs, UI labels, or normal code/terminal output.
 
 Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run data, never decode the whole video during `--benchmark`, and never ask for VLM verification sampling before `<name>_redacted.mp4` exists.
 
@@ -104,15 +105,16 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - **`PP-OCRv5 server`** (`v5-server`): ~165 MB ONNX, highest dense-UI / table accuracy.
    - **`Tesseract`** (`tesseract`): CPU `eng + chi_tra` fallback (`2.0×` upscale).
    - **`Gemma 4 E2B text guard`** (`llm-guard`, `--llm-guard`): ~2.6 GB LiteRT-LM (Python 3.11–3.12, auto GPU/CPU), in-process second-pass OCR text check — measures init time, `ms/batch` (16 lines), `ms/unique line`, and unique-line ETAs.
+   - **`Gemma 4 E2B audio PII filter`** (`audio`, `--redact-audio`): ~2.6 GB LiteRT-LM native audio (zero Whisper needed; Python 3.11–3.12, auto GPU/CPU), surgical mute/bleep of spoken PII — measures init time, `ms / 3s chunk`, real-time speed factor, and `~70% speech est.` / `100% continuous speech` ETAs.
    - **Skip benchmark**: Proceed directly to Step 3 without local benchmark numbers (explicit exception allowing Step 3 to list all installed models).
 
 2. **Run Instant 3-Frame Seek Benchmark** (unless the user skipped benchmarking):
-   Reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) — **zero full-video scan**, zero raw PII logged, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
+   Reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) and, when `audio` is selected, three `3.0s` audio chunks (`15%`, `50%`, `85%`) — **zero full-video/audio scan**, zero raw PII or transcript logged, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
    ```powershell
    python redact_video_pii.py "<input_video.mp4>" --benchmark --benchmark-models "<selected>"
    ```
-   *(Omitting `--benchmark-models` defaults to `"v5-mobile,v5-server,llm-guard"` and gracefully skips `llm-guard` if `google-adk`/`litert-lm`/the model is not installed.)*
-   Present the measured `ms/frame` and honest OCR ETA columns (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames worst-case`), plus the **Local Gemma 4 Text Guard** ETA table (`init time`, `ms/batch`, `ms/unique line`, and `50 / 150 / 500 / 1,000` unique-line ETAs) if `llm-guard` was benchmarked.
+   *(Valid tokens: `v5-mobile`, `v5-server`, `tesseract`, `llm-guard`, `audio`, `vlm`. Omitting `--benchmark-models` defaults to `"v5-mobile,v5-server,llm-guard"` and gracefully skips `llm-guard` if `google-adk`/`litert-lm`/the model is not installed.)*
+   Present the measured `ms/frame` and honest OCR ETA columns (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames worst-case`), plus the **Local Gemma 4 Text Guard** ETA table (`init time`, `ms/batch`, `ms/unique line`, and `50 / 150 / 500 / 1,000` unique-line ETAs) if `llm-guard` was benchmarked, and the **Local Gemma 4 Audio PII** ETA table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, and `100% continuous speech` ETAs) if `audio` was benchmarked.
 
 3. **Ask User to Pick Final OCR Model, Sampling & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
    Use `ask_question` to confirm:
@@ -120,6 +122,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - **OCR Sampling:** `--no-sample` *(all non-static frames, recommended)* vs `--sample --sample-fps <rate>` *(faster keyframe sampling; risks brief leaks during rapid transitions)*.
    - **Redaction Flags (multi-select):**
      - `--llm-guard`: Offer **ONLY** if `llm-guard` was selected in Step 1 and succeeded in Step 2 (include its measured init time, `ms/batch`, `ms/unique line`, and unique-line ETAs; adds `LLM_PII` boxes, never removes detections; optional `--llm-guard-model` and `--llm-guard-prompt`). **If `llm-guard` was not benchmarked or failed/was skipped in Step 2, omit `--llm-guard` from Step 3's options.**
+     - `--redact-audio` (`--audio-redact-mode mute|bleep`): Offer **ONLY** if `audio` was selected in Step 1 and succeeded in Step 2 (include its measured init time, `ms / 3s chunk`, real-time factor, and speech ETAs; surgically mutes or 1 kHz-bleeps spoken PII using LiteRT-LM + Gemma 4 E2B native audio). **If `audio` was not benchmarked or failed/was skipped in Step 2, omit `--redact-audio` from Step 3's options.**
      - `--no-person`: Disable English spaCy `PERSON` NER to cut UI/prose false positives.
      - `--cq 26`: Smaller output video under the 100 MB Gemini `read_file` limit (default `20`).
      - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
@@ -127,10 +130,10 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
      - `--redact-faces`: Optional — detect and redact human faces using OpenCV Haar cascade (OFF by default).
      - `--no-redact-qr`: Disable OpenCV QR code redaction (QR redaction is **ON by default**).
-     - `--mute-audio`: Optional — strip the audio track (`-an`) instead of copying audio to eliminate spoken PII risk (selective word-level bleeping is not built in).
+     - `--mute-audio`: Optional — strip the entire audio track (`-an`) via FFmpeg (takes precedence over `--redact-audio`).
      - `--preview-frames`: Save annotated debug PNGs to `./debug_redactions/`.
 
-   *(Exception: only if the user explicitly chose **"Skip benchmark"** in Step 1 may Step 3 list all installed OCR models and `--llm-guard` without local benchmark numbers.)*
+   *(Exception: only if the user explicitly chose **"Skip benchmark"** in Step 1 may Step 3 list all installed OCR models, `--llm-guard`, and `--redact-audio` without local benchmark numbers.)*
 
    Keep these defaults unless the user asks to change them: `--gpu` (auto CUDA/NVENC with CPU fallback; `--no-gpu` forces CPU), `--workers 0` (auto-tune), and `--resume` (automatic checkpoint resume). For `--llm-guard-prompt`, copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists following the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol).
 
@@ -145,6 +148,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - Confirm `<name>_redacted.mp4` was created and is non-empty.
    - Inspect `<name>_redaction_report.json` (zero raw PII text) and summarize `entity_summary`, `total_redaction_segments`, and `encoder` (`h264_nvenc` or `libx264`).
    - If `--llm-guard` was used, report the `llm_guard` block (`model`, `runtime`, `prompt`, `unique_lines_checked`, `spans_found`, `unparsed_lines`). A non-zero `unparsed_lines` means those lines were covered by the regex/NER recognizers only.
+   - If `--redact-audio` was used, report the `audio_redaction` block (`model`, `runtime`, `mode`, `chunks_checked`, `total_audio_sec`, and `flagged_segments` timestamps + categories — zero raw spoken transcript text).
    - If `--preview-frames` was enabled, check `./debug_redactions/` for annotated debug PNGs.
 
 ### Phase 2 — Post-Redaction Verification & Refinement *(ONLY after `<name>_redacted.mp4` exists)*

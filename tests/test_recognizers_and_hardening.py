@@ -1003,6 +1003,70 @@ class TestExpandedPiiRecognizers(unittest.TestCase):
         self.assertEqual(self._hits("Tue 12/22/2026 2:33 PM", "DATE_OF_BIRTH"), [])
         self.assertTrue(self._hits("Address: 123 Nathan Road, Kowloon", "STREET_ADDRESS"))
 
+    def test_benchmark_audio_flag_and_cli_help(self) -> None:
+        from types import SimpleNamespace
+        from typer.testing import CliRunner
+
+        runner = CliRunner()
+        help_res = runner.invoke(rvp.app, ["--help"], env={"COLUMNS": "160"})
+        self.assertEqual(help_res.exit_code, 0)
+        self.assertIn("--redact-audio", help_res.output)
+        self.assertIn("--audio-redact-mode", help_res.output)
+
+        closed = False
+
+        class FakeConv:
+            def send_message(self, msg, response_format=None):
+                return {"content": [{"text": '{"has_pii": false, "categories": []}'}]}
+
+            def close(self):
+                pass
+
+        class FakeEngine:
+            def create_conversation(self, **kwargs):
+                return FakeConv()
+
+            def close(self):
+                nonlocal closed
+                closed = True
+
+        fake_lm = SimpleNamespace(
+            ResponseFormat=SimpleNamespace(json=lambda s: s),
+            SamplerConfig=lambda **kw: kw,
+            ConstrainedDecodingConfig=lambda **kw: kw,
+            LiteRtLmConstraintProviderType=SimpleNamespace(LL_GUIDANCE="LL_GUIDANCE"),
+            ThinkingConfig=lambda **kw: kw,
+            Contents=lambda items: items,
+            Content=SimpleNamespace(AudioBytes=lambda b: b, Text=lambda t: t),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "aud.mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (160, 90))
+            for _ in range(10):
+                vw.write(np.zeros((90, 160, 3), dtype=np.uint8))
+            vw.release()
+            with (
+                patch.object(
+                    rvp,
+                    "_build_litert_audio_engine",
+                    return_value=(FakeEngine(), "litert-lm (gpu/gpu)", fake_lm),
+                ),
+                patch.object(
+                    rvp,
+                    "_extract_audio_chunk_wav_bytes",
+                    return_value=rvp._pcm16_to_wav_bytes(np.zeros(48000, dtype=np.int16)),
+                ),
+            ):
+                res = runner.invoke(
+                    rvp.app,
+                    [str(clip), "--benchmark", "--benchmark-models", "audio"],
+                    env={"COLUMNS": "160"},
+                )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertTrue(closed)
+            self.assertIn("Local Gemma 4 Audio PII Benchmark", res.output)
+
 
 if __name__ == "__main__":
     unittest.main()

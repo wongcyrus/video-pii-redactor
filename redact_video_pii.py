@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import bisect
 import hashlib
+import io
 import json
 import os
 import re
@@ -25,6 +26,7 @@ import tempfile
 import unicodedata
 import threading
 import time
+import wave
 from contextlib import contextmanager
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
@@ -215,7 +217,7 @@ def _perfetto_lane_and_cat(name: str) -> tuple[int, str]:
         return 2, "ocr"
     if name == "presidio.analyze":
         return 2, "presidio"
-    if name == "vlm.verify" or name == "llm_guard.batch" or name.startswith(
+    if name in ("vlm.verify", "audio.verify") or name == "llm_guard.batch" or name.startswith(
         ("invoke_workflow", "invoke_agent", "generate_content", "call_llm")
     ):
         return 3, "adk_gemma"
@@ -575,6 +577,30 @@ class VlmVerificationReport(BaseModel):
     flagged_frames: list[VlmFlaggedFrame] = Field(default_factory=list)
 
 
+class AudioRedactMode(str, Enum):
+    MUTE = "mute"
+    BLEEP = "bleep"
+
+
+class AudioRedactionSegment(BaseModel):
+    """Privacy-safe record of a spoken PII time window (never contains raw transcript text)."""
+
+    t_start: float = Field(ge=0.0)
+    t_end: float = Field(gt=0.0)
+    categories: list[str] = Field(default_factory=list)
+
+
+class AudioRedactionReport(BaseModel):
+    """Privacy-safe summary of local Gemma 4 E2B native-audio PII redaction."""
+
+    model: str
+    runtime: str
+    mode: str
+    chunks_checked: int = Field(ge=0)
+    total_audio_sec: float = Field(ge=0.0)
+    flagged_segments: list[AudioRedactionSegment] = Field(default_factory=list)
+
+
 class AuditReport(BaseModel):
     """Privacy-safe JSON audit log (never contains raw PII strings)."""
 
@@ -591,6 +617,7 @@ class AuditReport(BaseModel):
     segments: list[RedactionSegment]
     llm_guard: Optional[dict[str, object]] = None
     vlm_verification: Optional[VlmVerificationReport] = None
+    audio_redaction: Optional[AudioRedactionReport] = None
 
 
 # ---------------------------------------------------------------------------
@@ -3342,6 +3369,447 @@ def save_debug_preview(
 # ---------------------------------------------------------------------------
 
 
+_AUDIO_PII_ALLOWED_CATEGORIES = (
+    "person_name",
+    "student_id",
+    "gov_id",
+    "email_address",
+    "phone_number",
+    "username",
+    "credit_card",
+    "iban",
+    "secret_key",
+    "address",
+    "date_of_birth",
+    "ip_address",
+)
+_AUDIO_PII_ALLOWED_CATEGORY_SET = frozenset(_AUDIO_PII_ALLOWED_CATEGORIES)
+_AUDIO_PII_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "has_pii": {"type": "boolean"},
+        "categories": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(_AUDIO_PII_ALLOWED_CATEGORIES)},
+        },
+    },
+    "required": ["has_pii", "categories"],
+}
+_AUDIO_PII_SYSTEM = (
+    "You are a privacy auditor listening to a short spoken audio clip from a desktop "
+    "screen recording. Decide if ANY spoken personal data (PII) is clearly present: "
+    "real person or student names, student/staff/government IDs (HKID, SSN, passport), "
+    "email addresses, phone numbers, personal usernames, credit card or IBAN numbers, "
+    "API keys/secrets/passwords, dates of birth, street addresses, or non-loopback IPs. "
+    "Do NOT flag greetings, course/module codes, institution/company names, generic URLs, "
+    "or general tutorial narration. "
+    f"Only use categories from [{', '.join(_AUDIO_PII_ALLOWED_CATEGORIES)}]; "
+    "if none of these are clearly spoken, return has_pii=false and categories=[]. "
+    "Answer strictly with JSON matching the schema; never transcribe raw PII text."
+)
+
+
+def _pcm16_to_wav_bytes(samples_i16: np.ndarray, sample_rate: int = 16000) -> bytes:
+    """Serialize mono int16 PCM samples into in-memory WAV bytes."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(np.asarray(samples_i16, dtype=np.int16).tobytes())
+    return buf.getvalue()
+
+
+def _extract_audio_pcm16(video_path: Path, ffmpeg_exe: str) -> tuple[Optional[np.ndarray], float]:
+    """Extract 16 kHz mono 16-bit PCM audio from `video_path`; returns (None, 0.0) if absent."""
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "wav",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 or not res.stdout:
+        return None, 0.0
+    try:
+        with wave.open(io.BytesIO(res.stdout), "rb") as wf:
+            raw = wf.readframes(-1)
+    except wave.Error:
+        return None, 0.0
+    usable = (len(raw) // 2) * 2
+    if usable == 0:
+        return None, 0.0
+    samples = np.frombuffer(raw[:usable], dtype=np.int16).copy()
+    return samples, len(samples) / 16000.0
+
+
+def _extract_audio_chunk_wav_bytes(
+    video_path: Path, ffmpeg_exe: str, start_sec: float, duration_sec: float = 3.0
+) -> bytes:
+    """Fast-seek and extract a short 16 kHz mono WAV chunk for benchmarking."""
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{max(0.0, start_sec):.3f}",
+        "-t",
+        f"{max(0.2, duration_sec):.3f}",
+        "-i",
+        str(video_path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "wav",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode == 0 and res.stdout:
+        return res.stdout
+    return _pcm16_to_wav_bytes(np.zeros(int(16000 * duration_sec), dtype=np.int16), 16000)
+
+
+def segment_audio_speech_chunks(
+    samples_i16: np.ndarray,
+    sample_rate: int = 16000,
+    max_chunk_sec: float = 4.0,
+    overlap_sec: float = 0.4,
+    pad_sec: float = 0.12,
+) -> list[tuple[float, float]]:
+    """
+    Detect active speech intervals with a lightweight 50 ms RMS energy VAD, bridge
+    short pauses (< 0.30s), pad by +/- pad_sec, and split long speech runs into
+    overlapping 3.5s windows for Gemma 4 native audio inspection.
+    """
+    if samples_i16 is None or len(samples_i16) == 0:
+        return []
+    total_sec = len(samples_i16) / float(sample_rate)
+    frame_sec = 0.05
+    frame_len = max(1, int(sample_rate * frame_sec))
+    n_frames = len(samples_i16) // frame_len
+    if n_frames == 0:
+        return [(0.0, total_sec)]
+
+    trimmed = samples_i16[: n_frames * frame_len].reshape(n_frames, frame_len).astype(np.float32)
+    rms = np.sqrt(np.mean((trimmed / 32768.0) ** 2, axis=1))
+    noise_floor = float(np.percentile(rms, 20))
+    threshold = min(0.025, max(0.008, noise_floor * 2.5))
+    active = rms >= threshold
+
+    # Collect raw active runs
+    runs: list[tuple[int, int]] = []
+    start_f: Optional[int] = None
+    for i, flag in enumerate(active):
+        if flag and start_f is None:
+            start_f = i
+        elif not flag and start_f is not None:
+            runs.append((start_f, i))
+            start_f = None
+    if start_f is not None:
+        runs.append((start_f, n_frames))
+
+    if not runs:
+        return []
+
+    # Bridge pauses < 0.30s (6 frames of 50 ms)
+    bridge_frames = max(1, int(round(0.30 / frame_sec)))
+    merged_runs: list[tuple[int, int]] = [runs[0]]
+    for rs, re_f in runs[1:]:
+        ps, pe = merged_runs[-1]
+        if (rs - pe) <= bridge_frames:
+            merged_runs[-1] = (ps, re_f)
+        else:
+            merged_runs.append((rs, re_f))
+
+    # Drop tiny transient clicks (< 0.15s) and apply padding
+    padded: list[tuple[float, float]] = []
+    for rs, re_f in merged_runs:
+        if (re_f - rs) * frame_sec < 0.15:
+            continue
+        t0 = max(0.0, rs * frame_sec - pad_sec)
+        t1 = min(total_sec, re_f * frame_sec + pad_sec)
+        if padded and t0 <= padded[-1][1]:
+            padded[-1] = (padded[-1][0], max(padded[-1][1], t1))
+        else:
+            padded.append((t0, t1))
+
+    # Split intervals > max_chunk_sec into overlapping 3.5s windows
+    chunks: list[tuple[float, float]] = []
+    win_sec = min(3.5, max_chunk_sec)
+    stride = max(0.5, win_sec - overlap_sec)
+    for t0, t1 in padded:
+        if (t1 - t0) <= max_chunk_sec:
+            chunks.append((round(t0, 6), round(t1, 6)))
+            continue
+        cur = t0
+        while cur + win_sec < t1:
+            chunks.append((round(cur, 6), round(cur + win_sec, 6)))
+            cur += stride
+        chunks.append((round(max(t0, t1 - win_sec), 6), round(t1, 6)))
+    return chunks
+
+
+def _build_litert_audio_engine(model_path: Path, try_gpu: bool):
+    """Open LiteRT-LM engine with native audio support (GPU/GPU -> GPU/CPU -> CPU/CPU)."""
+    if sys.version_info < (3, 11):
+        raise RuntimeError(
+            "--redact-audio / --benchmark audio needs Python 3.11+ (required by litert-lm-api); "
+            f"this interpreter is {sys.version_info.major}.{sys.version_info.minor}."
+        )
+    try:
+        import litert_lm
+    except ImportError as exc:
+        raise RuntimeError(
+            "--redact-audio needs LiteRT-LM. Install once with:\n"
+            "  python -m pip install google-adk litert-lm-api litert-lm"
+        ) from exc
+
+    litert_lm.set_min_log_severity(litert_lm.LogSeverity.ERROR)
+    candidates = (
+        [
+            ("litert-lm (gpu/gpu)", lambda: litert_lm.Backend.GPU(), lambda: litert_lm.Backend.GPU()),
+            ("litert-lm (gpu/cpu)", lambda: litert_lm.Backend.GPU(), lambda: litert_lm.Backend.CPU()),
+            ("litert-lm (cpu/cpu)", lambda: litert_lm.Backend.CPU(), lambda: litert_lm.Backend.CPU()),
+        ]
+        if try_gpu
+        else [("litert-lm (cpu/cpu)", lambda: litert_lm.Backend.CPU(), lambda: litert_lm.Backend.CPU())]
+    )
+    last_exc: Optional[Exception] = None
+    for label, text_be, audio_be in candidates:
+        engine = None
+        try:
+            engine = litert_lm.Engine(
+                str(model_path),
+                backend=text_be(),
+                audio_backend=audio_be(),
+            )
+            return engine, label, litert_lm
+        except Exception as exc:
+            last_exc = exc
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    pass
+    raise RuntimeError(f"Failed to initialize LiteRT-LM audio engine: {last_exc}")
+
+
+def detect_audio_pii_with_gemma(
+    video_path: Path,
+    ffmpeg_exe: str,
+    model: str = LLM_GUARD_DEFAULT_MODEL,
+    try_gpu: bool = True,
+    mode: AudioRedactMode = AudioRedactMode.MUTE,
+    conv_reset_chunks: int = 12,
+    tracer: Optional[object] = None,
+    engine_factory=None,
+) -> AudioRedactionReport:
+    """
+    Detect spoken PII time windows locally using Google LiteRT-LM + Gemma 4 E2B
+    native audio (zero Whisper / zero cloud egress). Performs binary-search
+    sub-clip refinement on flagged chunks > 2.6s for tight surgical redaction.
+    """
+    active_tracer = tracer if tracer is not None else _NOOP_TRACER
+    expanded = Path(model).expanduser()
+    model_label = expanded.name if expanded.exists() else model
+
+    samples, total_audio_sec = _extract_audio_pcm16(video_path, ffmpeg_exe)
+    if samples is None or len(samples) == 0:
+        return AudioRedactionReport(
+            model=model_label,
+            runtime="none (no audio track)",
+            mode=mode.value,
+            chunks_checked=0,
+            total_audio_sec=0.0,
+            flagged_segments=[],
+        )
+
+    chunks = segment_audio_speech_chunks(samples, sample_rate=16000)
+    if not chunks:
+        return AudioRedactionReport(
+            model=model_label,
+            runtime="none (no speech detected)",
+            mode=mode.value,
+            chunks_checked=0,
+            total_audio_sec=round(total_audio_sec, 4),
+            flagged_segments=[],
+        )
+
+    with active_tracer.start_as_current_span("audio.verify") as audio_span:
+        if engine_factory is not None:
+            engine, runtime, lm_mod = engine_factory()
+        else:
+            model_path = resolve_litert_model_path(model)
+            engine, runtime, lm_mod = _build_litert_audio_engine(model_path, try_gpu=try_gpu)
+
+        conv = None
+        conv_uses = 0
+        response_format = lm_mod.ResponseFormat.json(_AUDIO_PII_SCHEMA)
+        sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+
+        def _open_conv():
+            kwargs: dict[str, object] = {
+                "system_message": _AUDIO_PII_SYSTEM,
+                "sampler_config": sampler,
+                "max_output_tokens": 128,
+            }
+            if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
+                lm_mod, "LiteRtLmConstraintProviderType"
+            ):
+                kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
+                    enable=True,
+                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+                )
+            if hasattr(lm_mod, "ThinkingConfig"):
+                kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
+            return engine.create_conversation(**kwargs)
+
+        def _check_window(t0: float, t1: float) -> tuple[bool, list[str]]:
+            nonlocal conv, conv_uses
+            s0 = max(0, int(round(t0 * 16000)))
+            s1 = min(len(samples), int(round(t1 * 16000)))
+            if s1 <= s0:
+                return False, []
+            wav_bytes = _pcm16_to_wav_bytes(samples[s0:s1], sample_rate=16000)
+            if conv is None or conv_uses >= max(1, conv_reset_chunks):
+                if conv is not None:
+                    conv.close()
+                conv = _open_conv()
+                conv_uses = 0
+            msg = lm_mod.Contents(
+                [
+                    lm_mod.Content.AudioBytes(wav_bytes),
+                    lm_mod.Content.Text("Inspect this audio clip for spoken PII. Reply with JSON only."),
+                ]
+            )
+            reply = conv.send_message(msg, response_format=response_format)
+            conv_uses += 1
+            return _parse_vlm_reply(reply, allowed_set=_AUDIO_PII_ALLOWED_CATEGORY_SET)
+
+        raw_flagged: list[tuple[float, float, list[str]]] = []
+        chunks_checked = 0
+        try:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]Audio PII scan (Gemma 4 Audio)[/bold cyan]"),
+                BarColumn(),
+                TextColumn("{task.completed}/{task.total} chunks"),
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                task_id = progress.add_task("audio", total=max(len(chunks), 1))
+                for t0, t1 in chunks:
+                    has_pii, cats = _check_window(t0, t1)
+                    chunks_checked += 1
+                    if has_pii and cats:
+                        if (t1 - t0) > 2.6:
+                            mid = (t0 + t1) / 2.0
+                            l_t0, l_t1 = t0, min(t1, mid + 0.25)
+                            r_t0, r_t1 = max(t0, mid - 0.25), t1
+                            l_hit, l_cats = _check_window(l_t0, l_t1)
+                            r_hit, r_cats = _check_window(r_t0, r_t1)
+                            chunks_checked += 2
+                            if l_hit and not r_hit:
+                                raw_flagged.append((l_t0, l_t1, l_cats or cats))
+                            elif r_hit and not l_hit:
+                                raw_flagged.append((r_t0, r_t1, r_cats or cats))
+                            else:
+                                raw_flagged.append((t0, t1, cats))
+                        else:
+                            raw_flagged.append((t0, t1, cats))
+                    progress.update(task_id, advance=1)
+        finally:
+            if conv is not None:
+                try:
+                    conv.close()
+                except Exception:
+                    pass
+            try:
+                engine.close()
+            except Exception:
+                pass
+
+        # Pad each flagged window by +/- 0.15s and merge overlapping/adjacent intervals
+        padded_flagged = sorted(
+            [
+                (max(0.0, t0 - 0.15), min(total_audio_sec, t1 + 0.15), set(cats))
+                for t0, t1, cats in raw_flagged
+            ],
+            key=lambda x: x[0],
+        )
+        merged_flagged: list[AudioRedactionSegment] = []
+        for t0, t1, cats in padded_flagged:
+            if t1 <= t0:
+                continue
+            if merged_flagged and t0 <= merged_flagged[-1].t_end + 0.25:
+                prev = merged_flagged[-1]
+                merged_flagged[-1] = AudioRedactionSegment(
+                    t_start=prev.t_start,
+                    t_end=round(max(prev.t_end, t1), 6),
+                    categories=sorted(set(prev.categories) | cats),
+                )
+            else:
+                merged_flagged.append(
+                    AudioRedactionSegment(
+                        t_start=round(t0, 6),
+                        t_end=round(t1, 6),
+                        categories=sorted(cats),
+                    )
+                )
+
+        audio_span.set_attribute("chunks_checked", chunks_checked)
+        audio_span.set_attribute("flagged_segments", len(merged_flagged))
+        audio_span.set_attribute("mode", mode.value)
+        audio_span.set_attribute("runtime", runtime)
+        return AudioRedactionReport(
+            model=model_label,
+            runtime=runtime,
+            mode=mode.value,
+            chunks_checked=chunks_checked,
+            total_audio_sec=round(total_audio_sec, 4),
+            flagged_segments=merged_flagged,
+        )
+
+
+def build_audio_filtergraph(
+    audio_segments: list[AudioRedactionSegment],
+    mode: AudioRedactMode = AudioRedactMode.MUTE,
+) -> tuple[str, bool]:
+    """
+    Build an FFmpeg audio filter for surgical PII muting or 1 kHz bleeping.
+    Returns (filter_string, is_complex_filtergraph).
+    """
+    if not audio_segments:
+        return "", False
+    enable_expr = "+".join(
+        f"between(t,{seg.t_start:.6f},{seg.t_end:.6f})" for seg in audio_segments
+    )
+    if mode == AudioRedactMode.MUTE:
+        return f"volume='if(gt({enable_expr},0),0,1)':eval=frame", False
+    # Bleep mode: silence original audio inside windows and mix a 1 kHz tone ONLY inside them
+    graph = (
+        f"[0:a]volume='if(gt({enable_expr},0),0,1)':eval=frame[orig_a];"
+        f"sine=frequency=1000:sample_rate=48000,"
+        f"volume='0.12*min(1,{enable_expr})':eval=frame[beep];"
+        f"[orig_a][beep]amix=inputs=2:duration=first:normalize=0[aout]"
+    )
+    return graph, True
+
+
 def check_ffmpeg_available() -> str:
     ffmpeg_exe = shutil.which("ffmpeg")
     if not ffmpeg_exe:
@@ -3439,8 +3907,10 @@ def render_redacted_video(
     duration_sec: float = 0.0,
     quality: int = 20,
     mute_audio: bool = False,
+    audio_segments: Optional[list[AudioRedactionSegment]] = None,
+    audio_mode: AudioRedactMode = AudioRedactMode.MUTE,
 ) -> None:
-    """Execute FFmpeg to render the redacted video (copying or stripping audio)."""
+    """Execute FFmpeg to render the redacted video (copying, stripping, or surgically redacting audio)."""
     output_video.parent.mkdir(parents=True, exist_ok=True)
 
     encoder_args = (
@@ -3448,10 +3918,26 @@ def render_redacted_video(
         if encoder == "h264_nvenc"
         else ["-c:v", "libx264", "-preset", "medium", "-crf", str(quality), "-pix_fmt", "yuv420p"]
     )
-    audio_map_args = [] if mute_audio else ["-map", "0:a?"]
-    audio_codec_args = ["-an"] if mute_audio else ["-c:a", "copy"]
+    active_audio_segs = [] if mute_audio else (audio_segments or [])
+    audio_filter_str, audio_is_complex = (
+        build_audio_filtergraph(active_audio_segs, mode=audio_mode)
+        if active_audio_segs
+        else ("", False)
+    )
+    if mute_audio:
+        audio_map_args: list[str] = []
+        audio_codec_args: list[str] = ["-an"]
+    elif audio_is_complex:
+        audio_map_args = ["-map", "[aout]"]
+        audio_codec_args = ["-c:a", "aac", "-b:a", "192k"]
+    elif audio_filter_str:
+        audio_map_args = ["-map", "0:a?"]
+        audio_codec_args = ["-af", audio_filter_str, "-c:a", "aac", "-b:a", "192k"]
+    else:
+        audio_map_args = ["-map", "0:a?"]
+        audio_codec_args = ["-c:a", "copy"]
 
-    if not segments:
+    if not segments and not audio_is_complex:
         cmd = [
             ffmpeg_exe,
             "-y",
@@ -3481,7 +3967,17 @@ def render_redacted_video(
             raise RuntimeError(f"FFmpeg copy failed:\n{res.stderr}")
         return
 
-    script_content = build_filtergraph_script(segments, mode=mode, box_color=box_color)
+    script_parts: list[str] = []
+    if segments:
+        script_parts.append(build_filtergraph_script(segments, mode=mode, box_color=box_color))
+        video_map_args = ["-map", "[vout]"]
+        video_codec_args = encoder_args
+    else:
+        video_map_args = ["-map", "0:v:0"]
+        video_codec_args = ["-c:v", "copy"]
+    if audio_is_complex:
+        script_parts.append(audio_filter_str)
+    script_content = ";\n".join(script_parts)
     filter_script_flag = select_filter_script_flag(ffmpeg_exe)
 
     with tempfile.NamedTemporaryFile(
@@ -3507,8 +4003,7 @@ def render_redacted_video(
             str(input_video),
             filter_script_flag,
             str(script_path),
-            "-map",
-            "[vout]",
+            *video_map_args,
             *audio_map_args,
             "-map_metadata",
             "-1",
@@ -3516,7 +4011,7 @@ def render_redacted_video(
             "-1",
             "-map_chapters",
             "-1",
-            *encoder_args,
+            *video_codec_args,
             *audio_codec_args,
             "-movflags",
             "+faststart",
@@ -4222,6 +4717,103 @@ def run_hardware_benchmark(
                 except Exception:
                     pass
 
+    if "audio" in requested:
+        audio_engine = None
+        audio_conv = None
+        try:
+            ffmpeg_exe = check_ffmpeg_available()
+            model_path = resolve_litert_model_path(llm_guard_model)
+            t_init = time.monotonic()
+            audio_engine, audio_runtime, lm_mod = _build_litert_audio_engine(
+                model_path, try_gpu=use_gpu
+            )
+            init_s = time.monotonic() - t_init
+
+            response_format = lm_mod.ResponseFormat.json(_AUDIO_PII_SCHEMA)
+            sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+            kwargs: dict[str, object] = {
+                "system_message": _AUDIO_PII_SYSTEM,
+                "sampler_config": sampler,
+                "max_output_tokens": 128,
+            }
+            if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
+                lm_mod, "LiteRtLmConstraintProviderType"
+            ):
+                kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
+                    enable=True,
+                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+                )
+            if hasattr(lm_mod, "ThinkingConfig"):
+                kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
+
+            starts = [
+                max(0.0, duration_sec * frac)
+                for frac in (0.15, 0.50, 0.85)
+            ]
+            wavs = [
+                _extract_audio_chunk_wav_bytes(video_path, ffmpeg_exe, st, 3.0)
+                for st in starts
+            ]
+
+            def _audio_msg(wav_bytes: bytes):
+                return lm_mod.Contents(
+                    [
+                        lm_mod.Content.AudioBytes(wav_bytes),
+                        lm_mod.Content.Text(
+                            "Inspect this audio clip for spoken PII. Reply with JSON only."
+                        ),
+                    ]
+                )
+
+            audio_conv = audio_engine.create_conversation(**kwargs)
+            audio_conv.send_message(_audio_msg(wavs[0]), response_format=response_format)
+            audio_times: list[float] = []
+            for w_bytes in wavs[1:3]:
+                t_a = time.monotonic()
+                audio_conv.send_message(_audio_msg(w_bytes), response_format=response_format)
+                audio_times.append(time.monotonic() - t_a)
+            avg_chunk_s = sum(audio_times) / len(audio_times)
+            rtf = 3.0 / max(avg_chunk_s, 1e-6)
+            chunks_70 = max(1, int(round((duration_sec * 0.70) / 3.0)))
+            chunks_100 = max(1, int(round(duration_sec / 3.0)))
+
+            audio_table = Table(
+                title=f"Local Gemma 4 Audio PII Benchmark (--redact-audio, {Path(model_path).parent.name}, {audio_runtime})"
+            )
+            audio_table.add_column("Speech Density", style="bold")
+            audio_table.add_column("3s Chunks", justify="right")
+            audio_table.add_column("Est. Audio PII Time (incl. init)", justify="right")
+            audio_table.add_row(
+                "~70% speech density (est.)",
+                f"{chunks_70:,}",
+                _format_duration(init_s + chunks_70 * avg_chunk_s),
+            )
+            audio_table.add_row(
+                "100% continuous speech (worst-case)",
+                f"{chunks_100:,}",
+                _format_duration(init_s + chunks_100 * avg_chunk_s),
+            )
+            console.print(audio_table)
+            console.print(
+                f"[dim]Init: {init_s:.1f}s | Avg: {avg_chunk_s * 1000.0:.0f} ms / 3s chunk "
+                f"({rtf:.2f}x real-time) | Fast-seeked 3 chunks (no full-audio decode, no transcript logged).[/dim]"
+            )
+        except Exception as exc:
+            console.print(
+                f"[yellow]Audio PII benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if audio_conv is not None:
+                try:
+                    audio_conv.close()
+                except Exception:
+                    pass
+            if audio_engine is not None:
+                try:
+                    audio_engine.close()
+                except Exception:
+                    pass
+
     if "vlm" in requested:
         try:
             model_path = resolve_litert_model_path(llm_guard_model)
@@ -4534,7 +5126,7 @@ def main(
     benchmark_models: Optional[str] = typer.Option(
         None,
         "--benchmark-models",
-        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,llm-guard,vlm (defaults to v5-mobile,v5-server,llm-guard).",
+        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,llm-guard,audio,vlm (defaults to v5-mobile,v5-server,llm-guard).",
     ),
     redact_qr: bool = typer.Option(
         True,
@@ -4550,6 +5142,17 @@ def main(
         False,
         "--mute-audio",
         help="Optional: strip audio track (-an) instead of copying audio to eliminate spoken PII risk.",
+    ),
+    redact_audio: bool = typer.Option(
+        False,
+        "--redact-audio/--no-redact-audio",
+        help="Optional: detect and mute/bleep spoken PII using Google LiteRT-LM + Gemma 4 E2B native audio (OFF by default).",
+    ),
+    audio_redact_mode: AudioRedactMode = typer.Option(
+        AudioRedactMode.MUTE,
+        "--audio-redact-mode",
+        case_sensitive=False,
+        help="Audio PII redaction style when --redact-audio is enabled: mute (silence) or bleep (1 kHz tone).",
     ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
@@ -4860,6 +5463,21 @@ def main(
                     f"[green]{len(merged_segments)}[/green] continuous redaction segments."
                 )
 
+            # 4b. Optional surgical spoken PII detection (--redact-audio, skipped if --mute-audio)
+            audio_report: Optional[AudioRedactionReport] = None
+            if redact_audio and not mute_audio:
+                audio_try_gpu = use_gpu and (
+                    encoder == "h264_nvenc" or shutil.which("nvidia-smi") is not None
+                )
+                audio_report = detect_audio_pii_with_gemma(
+                    video_path=input_video,
+                    ffmpeg_exe=ffmpeg_exe,
+                    model=llm_guard_model,
+                    try_gpu=audio_try_gpu,
+                    mode=audio_redact_mode,
+                    tracer=tracer,
+                )
+
             # 5. Render video with FFmpeg
             console.print(f"[bold]Rendering redacted video ({mode.value} mode)...[/bold]")
             with tracer.start_as_current_span("ffmpeg.render") as render_span:
@@ -4877,6 +5495,8 @@ def main(
                     duration_sec=metadata.duration_sec,
                     quality=quality,
                     mute_audio=mute_audio,
+                    audio_segments=audio_report.flagged_segments if audio_report else None,
+                    audio_mode=audio_redact_mode,
                 )
                 output_bytes = output_video.stat().st_size if output_video.exists() else 0
                 render_span.set_attribute("output_bytes", output_bytes)
@@ -4915,6 +5535,7 @@ def main(
                     segments=merged_segments,
                     llm_guard=guard.summary() if guard is not None else preserved_llm_guard,
                     vlm_verification=vlm_report,
+                    audio_redaction=audio_report,
                 )
                 report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
                 report_span.set_attribute("output_file", report_path.name)
@@ -4929,6 +5550,11 @@ def main(
                 console.print(f"  OTel Trace (JSONL):    {active_jsonl_path}")
             if active_perfetto_path is not None:
                 console.print(f"  OTel Trace (Perfetto): {active_perfetto_path}")
+            if audio_report is not None:
+                console.print(
+                    f"  Audio PII ({audio_report.mode}): {len(audio_report.flagged_segments)} segment(s) "
+                    f"across {audio_report.chunks_checked} chunk(s) ({audio_report.runtime})"
+                )
             if vlm_report is not None:
                 status_label = "[bold green]PASSED[/bold green]" if vlm_report.passed else "[bold yellow]FLAGGED[/bold yellow]"
                 console.print(
