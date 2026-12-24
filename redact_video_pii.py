@@ -16,6 +16,7 @@ import asyncio
 import bisect
 import gc
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 import cv2
 import numpy as np
@@ -2950,7 +2951,10 @@ class LlmPiiGuard:
         self._check_batch(batch[mid:], frame_idx=frame_idx, total_lines=len(batch[mid:]))
 
     def find_spans(
-        self, lines: list[str], frame_idx: Optional[int] = None
+        self,
+        lines: list[str],
+        frame_idx: Optional[int] = None,
+        on_batch_progress: Optional[Callable[[int, int, int, int], None]] = None,
     ) -> dict[str, list[tuple[int, int]]]:
         """Return PII character spans for each line, querying the model for unseen lines."""
         with self._lock:
@@ -2966,13 +2970,28 @@ class LlmPiiGuard:
                     or (len(ln.strip()) >= 3 and any(c.isalnum() for c in ln))
                 )
             ]
-            for i in range(0, len(pending), self.batch_lines):
+            total_batches = (
+                (len(pending) + self.batch_lines - 1) // self.batch_lines
+                if pending
+                else 0
+            )
+            for b_idx, i in enumerate(range(0, len(pending), self.batch_lines), start=1):
                 self._check_batch(
                     pending[i : i + self.batch_lines],
                     cache_hits=cache_hits if i == 0 else 0,
                     frame_idx=frame_idx,
                     total_lines=len(unique_lines),
                 )
+                if on_batch_progress is not None:
+                    try:
+                        on_batch_progress(
+                            b_idx,
+                            total_batches,
+                            min(i + self.batch_lines, len(pending)),
+                            len(pending),
+                        )
+                    except Exception:
+                        pass
             self.last_call_stats = {
                 "total_lines": len(unique_lines),
                 "cache_hits": cache_hits,
@@ -2992,6 +3011,57 @@ class LlmPiiGuard:
         }
 
 
+def _detections_from_guard_spans(
+    ocr_lines: list[tuple[str, list[OcrToken]]],
+    normalized_lines: list[str],
+    guard_spans: dict[str, list[tuple[int, int]]],
+    existing_spans_by_line: list[list[tuple[int, int]]],
+    width: int,
+    height: int,
+    padding_px: int,
+) -> list[FrameDetection]:
+    """Convert deferred LLM-guard character spans into padded FrameDetections, skipping Presidio-covered spans."""
+    detections: list[FrameDetection] = []
+    for line_text, (_, tokens), covered_spans in zip(
+        normalized_lines, ocr_lines, existing_spans_by_line
+    ):
+        for g_start, g_end in guard_spans.get(line_text, []):
+            if any(s <= g_start and e >= g_end for s, e in covered_spans):
+                continue
+            overlapping = [
+                tok
+                for tok in tokens
+                if tok.char_end > g_start and tok.char_start < g_end
+            ]
+            if not overlapping:
+                continue
+            spans = [_slice_token_box(t, g_start, g_end, LLM_GUARD_ENTITY) for t in overlapping]
+            raw_x1 = min(sp[0] for sp in spans)
+            raw_y1 = min(t.y for t in overlapping)
+            raw_x2 = max(sp[1] for sp in spans)
+            raw_y2 = max(t.y + t.h for t in overlapping)
+            raw_w = raw_x2 - raw_x1
+            raw_h = raw_y2 - raw_y1
+            if raw_w < 14 or raw_h < 8:
+                continue
+            x1 = max(0, raw_x1 - padding_px)
+            y1 = max(0, raw_y1 - padding_px)
+            x2 = min(width, raw_x2 + padding_px)
+            y2 = min(height, raw_y2 + padding_px)
+            if x2 > x1 and y2 > y1:
+                detections.append(
+                    FrameDetection(
+                        x=x1,
+                        y=y1,
+                        w=x2 - x1,
+                        h=y2 - y1,
+                        entity_type=LLM_GUARD_ENTITY,
+                        score=1.0,
+                    )
+                )
+    return detections
+
+
 def _analyze_ocr_lines(
     ocr_lines: list[tuple[str, list[OcrToken]]],
     width: int,
@@ -3004,6 +3074,7 @@ def _analyze_ocr_lines(
     tracer: Optional[object] = None,
     frame_idx: Optional[int] = None,
     frame_metrics: Optional[dict[str, object]] = None,
+    out_covered_spans: Optional[list[list[tuple[int, int]]]] = None,
 ) -> list[FrameDetection]:
     """Run Presidio entity analysis on extracted OCR lines and build padded boxes."""
     detections: list[FrameDetection] = []
@@ -3027,6 +3098,8 @@ def _analyze_ocr_lines(
                 entities=entities,
                 score_threshold=min_score,
             )
+            if out_covered_spans is not None:
+                out_covered_spans.append([(r.start, r.end) for r in results])
             # Add LLM-guard spans that the regex/NER recognizers did not already cover
             for g_start, g_end in guard_spans.get(line_text, []):
                 if not any(r.start <= g_start and r.end >= g_end for r in results):
@@ -3413,6 +3486,8 @@ def process_video_frames_parallel(
     redact_qr: bool = True,
     redact_faces: bool = False,
     on_progress: Optional[object] = None,
+    llm_guard_factory: Optional[Callable[[], LlmPiiGuard]] = None,
+    llm_guard_sig: Optional[str] = None,
 ) -> tuple[list[RedactionSegment], dict[str, int], VideoMetadata]:
     """
     Stream frames from `video_path` (all frames when `no_sample=True`, or
@@ -3432,6 +3507,8 @@ def process_video_frames_parallel(
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     duration_sec = total_frames / fps if total_frames > 0 else 0.0
 
+    has_llm_guard = (llm_guard is not None) or (llm_guard_factory is not None)
+    guard_preloaded = llm_guard is not None
     cpu_total = os.cpu_count() or 4
     bench_workers = (
         _lookup_optimal_ocr_workers(
@@ -3440,7 +3517,7 @@ def process_video_frames_parallel(
             use_gpu=use_cuda,
             width=width,
             height=height,
-            with_llm_guard=(llm_guard is not None),
+            with_llm_guard=guard_preloaded,
         )
         if workers <= 0
         else None
@@ -3449,7 +3526,7 @@ def process_video_frames_parallel(
         auto_tune = False
         pool_max = bench_workers
         target_concurrency = bench_workers
-        guard_tag = ", +llm-guard VRAM budget" if llm_guard is not None else ""
+        guard_tag = ", +llm-guard VRAM budget" if guard_preloaded else ""
         console.print(
             f"[bold]Auto workers:[/bold] {bench_workers} (from hardware benchmark{guard_tag})"
         )
@@ -3515,6 +3592,18 @@ def process_video_frames_parallel(
     roi_ocr_frames = 0
     running_detections = 0
     raw_frame_results: list[tuple[int, float, Optional[tuple[int, int, int, int]], list[FrameDetection]]] = []
+    deferred_guard_frames: list[
+        tuple[
+            int,
+            float,
+            Optional[tuple[int, int, int, int]],
+            list[str],
+            list[tuple[str, list[OcrToken]]],
+            list[list[tuple[int, int]]],
+            list[FrameDetection],
+            Optional[np.ndarray],
+        ]
+    ] = []
     entity_counts: dict[str, int] = {}
 
     # Auto-tuner state (hill-climbing on frames/sec throughput)
@@ -3555,7 +3644,9 @@ def process_video_frames_parallel(
         "redact_qr": redact_qr,
         "redact_faces": redact_faces,
         "llm_guard": (
-            f"{llm_guard.model}|{llm_guard.prompt_id}" if llm_guard is not None else None
+            f"{llm_guard.model}|{llm_guard.prompt_id}"
+            if llm_guard is not None
+            else llm_guard_sig
         ),
     }
     ckpt_file = None
@@ -3652,6 +3743,7 @@ def process_video_frames_parallel(
                 infer_span.set_attribute("token_count", token_count)
                 infer_span.set_attribute("duration_ms", ocr_ms)
                 infer_span.end(end_time=ocr_end_ns)
+                covered_spans: list[list[tuple[int, int]]] = []
                 detections = _analyze_ocr_lines(
                     ocr_lines=ocr_lines,
                     width=width,
@@ -3660,10 +3752,11 @@ def process_video_frames_parallel(
                     entities=entities,
                     padding_px=padding_px,
                     min_score=min_score,
-                    llm_guard=llm_guard,
+                    llm_guard=None,
                     tracer=active_tracer,
                     frame_idx=f_idx,
                     frame_metrics=frame_metrics,
+                    out_covered_spans=covered_spans if has_llm_guard else None,
                 )
                 extra_dets: list[FrameDetection] = []
                 if redact_qr and detect_img is not None:
@@ -3692,15 +3785,30 @@ def process_video_frames_parallel(
                 for mk, mv in frame_metrics.items():
                     frame_span.set_attribute(mk, mv)
                 frame_span.set_attribute("detections", len(detections))
-            if detections and preview_frames and preview_img is not None:
-                save_debug_preview(
-                    frame_bgr=preview_img,
-                    detections=detections,
-                    frame_idx=f_idx,
-                    timestamp=ts,
-                    preview_dir=preview_dir,
+            if has_llm_guard:
+                normalized_lines = [_normalize_ocr_text(raw) for raw, _ in ocr_lines]
+                deferred_guard_frames.append(
+                    (
+                        f_idx,
+                        ts,
+                        roi_box,
+                        normalized_lines,
+                        ocr_lines,
+                        covered_spans,
+                        detections,
+                        preview_img if preview_frames else None,
+                    )
                 )
-            raw_frame_results.append((f_idx, ts, roi_box, detections))
+            else:
+                if detections and preview_frames and preview_img is not None:
+                    save_debug_preview(
+                        frame_bgr=preview_img,
+                        detections=detections,
+                        frame_idx=f_idx,
+                        timestamp=ts,
+                        preview_dir=preview_dir,
+                    )
+                raw_frame_results.append((f_idx, ts, roi_box, detections))
             running_detections += len(detections)
             tune_window_done += 1
             if on_progress is not None and (
@@ -3721,7 +3829,7 @@ def process_video_frames_parallel(
                     )
                 except Exception:
                     pass
-            if ckpt_file is not None:
+            if not has_llm_guard and ckpt_file is not None:
                 ckpt_file.write(
                     json.dumps(
                         {
@@ -4058,8 +4166,177 @@ def process_video_frames_parallel(
         if ocr_pool is not None:
             ocr_pool.close()
 
-    if ckpt_file is not None:
-        ckpt_file.close()
+    # Stage 1b: Deferred bulk 16-line batched LlmPiiGuard pass (runs AFTER OCR pool closes)
+    try:
+        if has_llm_guard and deferred_guard_frames:
+            deferred_guard_frames.sort(key=lambda item: item[0])
+            if llm_guard is None and llm_guard_factory is not None:
+                load_msg = (
+                    "OCR complete & GPU pool released — loading Gemma 4 Text Guard "
+                    "for bulk 16-line batch pass..."
+                )
+                console.print(f"[cyan]{load_msg}[/cyan]")
+                if on_progress is not None:
+                    try:
+                        on_progress(
+                            {
+                                "stage": "video_ocr",
+                                "event": "llm_guard",
+                                "message": load_msg,
+                            }
+                        )
+                    except Exception:
+                        pass
+                active_guard = llm_guard_factory()
+            else:
+                active_guard = llm_guard
+            assert active_guard is not None
+
+            all_unique_lines = list(
+                dict.fromkeys(ln for item in deferred_guard_frames for ln in item[3])
+            )
+            start_msg = (
+                f"Gemma 4 Text Guard: scanning {len(all_unique_lines):,} unique OCR "
+                "line(s) in packed 16-line batches..."
+            )
+            console.print(f"[bold cyan]{start_msg}[/bold cyan]")
+            if on_progress is not None:
+                try:
+                    on_progress(
+                        {
+                            "stage": "video_ocr",
+                            "event": "llm_guard",
+                            "message": start_msg,
+                        }
+                    )
+                except Exception:
+                    pass
+
+            batch_size = max(1, int(getattr(active_guard, "batch_lines", 16)))
+            est_batches = max(1, (len(all_unique_lines) + batch_size - 1) // batch_size)
+            with (
+                active_tracer.start_as_current_span("llm_guard.bulk_pass") as guard_span,
+                Progress(
+                    SpinnerColumn(),
+                    TextColumn("[bold cyan]Gemma 4 Text Guard (bulk)[/bold cyan]"),
+                    BarColumn(),
+                    TextColumn("{task.completed}/{task.total} batches"),
+                    TimeElapsedColumn(),
+                    console=console,
+                ) as guard_progress,
+            ):
+                guard_task = guard_progress.add_task("llm_guard", total=est_batches)
+
+                def _on_batch_progress(
+                    b_idx: int, total_b: int, done_lines: int, total_lines: int
+                ) -> None:
+                    if total_b > 0:
+                        guard_progress.update(guard_task, total=total_b, completed=b_idx)
+                    if on_progress is not None:
+                        try:
+                            on_progress(
+                                {
+                                    "stage": "video_ocr",
+                                    "event": "llm_guard",
+                                    "batch": b_idx,
+                                    "total_batches": total_b,
+                                    "lines_done": done_lines,
+                                    "total_lines": total_lines,
+                                    "message": (
+                                        f"Gemma 4 Text Guard [bulk {batch_size}/batch]: "
+                                        f"batch {b_idx}/{total_b} ({done_lines}/{total_lines} unique lines)"
+                                    ),
+                                }
+                            )
+                        except Exception:
+                            pass
+
+                t_bulk = time.monotonic()
+                find_spans_sig = inspect.signature(active_guard.find_spans)
+                accepts_progress = "on_batch_progress" in find_spans_sig.parameters or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in find_spans_sig.parameters.values()
+                )
+                if accepts_progress:
+                    all_guard_spans = active_guard.find_spans(
+                        all_unique_lines,
+                        on_batch_progress=_on_batch_progress,
+                    )
+                else:
+                    all_guard_spans = active_guard.find_spans(all_unique_lines)
+                bulk_ms = round((time.monotonic() - t_bulk) * 1000.0, 3)
+                spans_found_total = getattr(
+                    active_guard,
+                    "spans_found",
+                    sum(len(v) for v in all_guard_spans.values()),
+                )
+                guard_span.set_attribute("unique_lines", len(all_unique_lines))
+                guard_span.set_attribute("spans_found", spans_found_total)
+                guard_span.set_attribute("duration_ms", bulk_ms)
+
+            for (
+                f_idx,
+                ts,
+                roi_box,
+                norm_lines,
+                ocr_lines_f,
+                covered_spans_f,
+                dets,
+                preview_img_f,
+            ) in deferred_guard_frames:
+                extra_llm = _detections_from_guard_spans(
+                    ocr_lines=ocr_lines_f,
+                    normalized_lines=norm_lines,
+                    guard_spans=all_guard_spans,
+                    existing_spans_by_line=covered_spans_f,
+                    width=width,
+                    height=height,
+                    padding_px=padding_px,
+                )
+                dets.extend(extra_llm)
+                running_detections += len(extra_llm)
+                if dets and preview_frames and preview_img_f is not None:
+                    save_debug_preview(
+                        frame_bgr=preview_img_f,
+                        detections=dets,
+                        frame_idx=f_idx,
+                        timestamp=ts,
+                        preview_dir=preview_dir,
+                    )
+                raw_frame_results.append((f_idx, ts, roi_box, dets))
+                if ckpt_file is not None:
+                    ckpt_file.write(
+                        json.dumps(
+                            {
+                                "frame_idx": f_idx,
+                                "ts": ts,
+                                "roi_box": list(roi_box) if roi_box is not None else None,
+                                "detections": [d.__dict__ for d in dets],
+                            }
+                        )
+                        + "\n"
+                    )
+                    ckpt_file.flush()
+
+            done_msg = (
+                f"Gemma 4 Text Guard complete: {len(all_unique_lines):,} unique lines "
+                f"checked, {spans_found_total} span(s) found"
+            )
+            console.print(f"[green]{done_msg}[/green]")
+            if on_progress is not None:
+                try:
+                    on_progress(
+                        {
+                            "stage": "video_ocr",
+                            "event": "llm_guard",
+                            "message": done_msg,
+                        }
+                    )
+                except Exception:
+                    pass
+    finally:
+        if ckpt_file is not None:
+            ckpt_file.close()
 
     cap.release()
 
@@ -8310,6 +8587,8 @@ def main(
                         include_person=not no_person,
                     )
 
+                    guard_factory: Optional[Callable[[], LlmPiiGuard]] = None
+                    llm_guard_sig: Optional[str] = None
                     if llm_guard:
                         # Reuse the GPU signals the pipeline already gathered; --no-gpu forces CPU
                         gpu_detected = use_gpu and (
@@ -8317,18 +8596,38 @@ def main(
                             or rapidocr_cuda
                             or shutil.which("nvidia-smi") is not None
                         )
-                        guard = LlmPiiGuard(
-                            model=llm_guard_model,
-                            try_gpu=gpu_detected,
-                            policy=load_llm_guard_policy(llm_guard_prompt),
-                            tracer=tracer,
+                        resolve_litert_model_path(llm_guard_model)
+                        guard_policy = load_llm_guard_policy(llm_guard_prompt)
+                        expanded_gm = Path(llm_guard_model).expanduser()
+                        guard_model_label = (
+                            expanded_gm.name if expanded_gm.exists() else llm_guard_model
                         )
-                        preflight_span.set_attribute("guard_model", guard.model)
-                        preflight_span.set_attribute("guard_runtime", f"litert-lm ({guard.backend})")
-                        preflight_span.set_attribute("guard_policy", guard.prompt_id)
+                        custom_policy = guard_policy.strip() != LLM_GUARD_DEFAULT_POLICY
+                        policy_digest = hashlib.sha256(
+                            guard_policy.strip().encode("utf-8")
+                        ).hexdigest()[:12]
+                        guard_prompt_id = (
+                            f"custom:{policy_digest}" if custom_policy else "default"
+                        )
+                        llm_guard_sig = f"{guard_model_label}|{guard_prompt_id}"
+
+                        def _build_guard() -> LlmPiiGuard:
+                            nonlocal guard
+                            guard = LlmPiiGuard(
+                                model=llm_guard_model,
+                                try_gpu=gpu_detected,
+                                policy=guard_policy,
+                                tracer=tracer,
+                            )
+                            return guard
+
+                        guard_factory = _build_guard
+                        preflight_span.set_attribute("guard_model", guard_model_label)
+                        preflight_span.set_attribute("guard_runtime", "litert-lm (deferred)")
+                        preflight_span.set_attribute("guard_policy", guard_prompt_id)
                         console.print(
-                            f"[bold]LLM Guard:[/bold] {guard.model} via Google ADK on LiteRT-LM "
-                            f"({guard.backend}, in-process, prompt: {guard.prompt_id})"
+                            f"[bold]LLM Guard:[/bold] {guard_model_label} via Google ADK on LiteRT-LM "
+                            f"(deferred bulk 16-line pass after OCR, prompt: {guard_prompt_id})"
                         )
 
             preview_dir = Path("./debug_redactions")
@@ -8408,7 +8707,9 @@ def main(
                                 ocr_scale=effective_ocr_scale,
                                 ocr_engine=ocr_engine,
                                 use_cuda=rapidocr_cuda,
-                                llm_guard=guard,
+                                llm_guard=None,
+                                llm_guard_factory=guard_factory,
+                                llm_guard_sig=llm_guard_sig,
                                 tracer=tracer,
                                 static_refresh_frames=static_refresh_frames,
                                 static_mode=static_mode,
@@ -8467,7 +8768,9 @@ def main(
                             ocr_scale=effective_ocr_scale,
                             ocr_engine=ocr_engine,
                             use_cuda=rapidocr_cuda,
-                            llm_guard=guard,
+                            llm_guard=None,
+                            llm_guard_factory=guard_factory,
+                            llm_guard_sig=llm_guard_sig,
                             tracer=tracer,
                             static_refresh_frames=static_refresh_frames,
                             static_mode=static_mode,

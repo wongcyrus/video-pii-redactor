@@ -312,7 +312,7 @@ class IntakeConfigAgent(BaseAgent):
                 width,
                 height,
                 rvp.LLM_GUARD_DEFAULT_MODEL,
-                bool(cfg.get("llm_guard", False)),
+                False,
             )
             if int(cfg.get("workers", 0)) == 0
             else None
@@ -329,12 +329,11 @@ class IntakeConfigAgent(BaseAgent):
         )
         cfg["effective_parallel_audio"] = effective_parallel_audio
         resolved_workers = int(cfg.get("workers", 0)) or cached_workers or 0
-        guard_suffix = ", +llm-guard" if cfg.get("llm_guard") else ""
         workers_note = (
             f"{cfg['workers']} (explicit)"
             if int(cfg.get("workers", 0)) > 0
             else (
-                f"{cached_workers} (cached benchmark{guard_suffix})"
+                f"{cached_workers} (cached benchmark)"
                 if cached_workers
                 else "auto"
             )
@@ -397,9 +396,14 @@ class VideoOcrGuardAgent(BaseAgent):
         holder: dict[str, Any] = {}
 
         def _fmt(p: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-            if p.get("event") == "vram_scale":
+            if p.get("event") in ("vram_scale", "llm_guard"):
+                default_msg = (
+                    "Dynamic VRAM scaling"
+                    if p.get("event") == "vram_scale"
+                    else "Gemma 4 Text Guard update"
+                )
                 return (
-                    str(p.get("message", "Dynamic VRAM scaling")),
+                    str(p.get("message", default_msg)),
                     {"ocr_progress": dict(p)},
                 )
             w_tag = f" [{p['active_workers']}w]" if p.get("active_workers") else ""
@@ -456,12 +460,22 @@ class VideoOcrGuardAgent(BaseAgent):
                 analyzer, target_entities = rvp.build_analyzer(
                     custom_terms=[], include_person=not cfg["no_person"]
                 )
-                guard = None
+                guard_holder: list[Any] = []
+                guard_factory: Optional[Callable[[], Any]] = None
+                llm_guard_sig: Optional[str] = None
                 try:
                     if cfg["llm_guard"]:
-                        guard = rvp.LlmPiiGuard(
-                            model=rvp.LLM_GUARD_DEFAULT_MODEL, try_gpu=use_gpu
-                        )
+                        rvp.resolve_litert_model_path(rvp.LLM_GUARD_DEFAULT_MODEL)
+                        llm_guard_sig = f"{rvp.LLM_GUARD_DEFAULT_MODEL}|default"
+
+                        def _build_guard() -> Any:
+                            g = rvp.LlmPiiGuard(
+                                model=rvp.LLM_GUARD_DEFAULT_MODEL, try_gpu=use_gpu
+                            )
+                            guard_holder.append(g)
+                            return g
+
+                        guard_factory = _build_guard
                     raw_segments, entity_counts, metadata = rvp.process_video_frames_parallel(
                         video_path=video_path,
                         analyzer=analyzer,
@@ -480,7 +494,9 @@ class VideoOcrGuardAgent(BaseAgent):
                         ocr_scale=ocr_scale,
                         ocr_engine=ocr_engine,
                         use_cuda=rapidocr_cuda,
-                        llm_guard=guard,
+                        llm_guard=None,
+                        llm_guard_factory=guard_factory,
+                        llm_guard_sig=llm_guard_sig,
                         static_refresh_frames=int(cfg["static_refresh_frames"]),
                         static_mode=static_mode,
                         ocr_model=ocr_model,
@@ -501,11 +517,13 @@ class VideoOcrGuardAgent(BaseAgent):
                         "metadata": metadata,
                         "ocr_lang": ocr_lang,
                         "use_cuda": rapidocr_cuda,
-                        "llm_guard_summary": guard.summary() if guard is not None else None,
+                        "llm_guard_summary": (
+                            guard_holder[0].summary() if guard_holder else None
+                        ),
                     }
                 finally:
-                    if guard is not None:
-                        guard.close()
+                    if guard_holder:
+                        guard_holder[0].close()
 
             async for ev in _run_with_live_events(_real_ocr, self.name, _fmt, holder):
                 yield ev

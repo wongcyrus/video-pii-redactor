@@ -350,6 +350,7 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
 
 - **VRAM-Aware `--benchmark` (`ocr_sweep_version = 3`):** GPU OCR worker sweeps stop cleanly at **`<= 75%` VRAM** to prevent paging cliffs, measure per-worker OCR VRAM alongside Gemma 4 VRAM, and report both **`OCR only`** and co-resident **`OCR + --llm-guard`** worker budgets (automatically applied by `--workers 0`).
 - **Dynamic Runtime GPU Session Pool (`_ManagedRapidOcrPool`):** On CUDA GPUs, auto-workers dynamically calibrate startup capacity against an **`<= 80%` VRAM ceiling** and poll live VRAM during execution—evicting excess idle and checked-out ONNX Runtime CUDA sessions if usage hits **`>= 88%`** (emitting live `vram_scale` progress events in `adk web`).
+- **Two-Stage Deferred Bulk-Batched `LlmPiiGuard`:** When `--llm-guard` is enabled, **Stage 1a** runs OCR + Presidio non-stop at full GPU worker speed (zero per-frame LLM stalls, zero OCR/Gemma VRAM overlap) and closes the GPU OCR pool before **Stage 1b** lazily loads Gemma 4 Text Guard to scan all deduplicated unique OCR lines in packed 16-line batches (streaming live `llm_guard` batch progress events in `adk web`).
 
 ---
 

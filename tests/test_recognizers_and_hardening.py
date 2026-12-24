@@ -1274,6 +1274,201 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
         self.assertEqual(scale_events[0]["active_workers"], 2)
         self.assertEqual(scale_events[1]["active_workers"], 1)
 
+    def test_deferred_bulk_llm_guard_runs_after_ocr_pool_close_without_microbatching(self) -> None:
+        import threading
+
+        analyzer, entities = rvp.build_analyzer([], include_person=False)
+        timeline: list[str] = []
+        timeline_lock = threading.Lock()
+        events: list[dict[str, object]] = []
+        find_spans_calls: list[list[str]] = []
+        orig_close = rvp._ManagedRapidOcrPool.close
+        with_llm_guard_seen: list[bool] = []
+
+        def _spy_lookup(*args, **kwargs):
+            with_llm_guard_seen.append(bool(kwargs.get("with_llm_guard", False)))
+            return 2
+
+        def _spy_close(self) -> None:
+            with timeline_lock:
+                timeline.append("pool_close")
+            return orig_close(self)
+
+        shared_email_line = "Contact: alex.chan@example.edu.hk"
+        shared_secret_line = "Backup phrase: velvet-anchor-92"
+
+        def _fake_ocr(frame_bgr, *args, **kwargs):
+            frame_slot = int(round(float(np.mean(frame_bgr)) / 40.0))
+            note_line = f"Row note #{frame_slot}"
+            with timeline_lock:
+                timeline.append(f"ocr_frame:{frame_slot}")
+            return [
+                (
+                    shared_email_line,
+                    [
+                        rvp.OcrToken(
+                            text=shared_email_line,
+                            x=10,
+                            y=20,
+                            w=480,
+                            h=24,
+                            char_start=0,
+                            char_end=len(shared_email_line),
+                        )
+                    ],
+                ),
+                (
+                    shared_secret_line,
+                    [
+                        rvp.OcrToken(
+                            text=shared_secret_line,
+                            x=10,
+                            y=60,
+                            w=480,
+                            h=24,
+                            char_start=0,
+                            char_end=len(shared_secret_line),
+                        )
+                    ],
+                ),
+                (
+                    note_line,
+                    [
+                        rvp.OcrToken(
+                            text=note_line,
+                            x=10,
+                            y=100,
+                            w=300,
+                            h=24,
+                            char_start=0,
+                            char_end=len(note_line),
+                        )
+                    ],
+                ),
+            ]
+
+        class _FakeBulkGuard:
+            def __init__(self) -> None:
+                self.batch_lines = 16
+                self.spans_found = 0
+                self.model = "fake-gemma"
+                self.prompt_id = "default"
+                self.unparsed_lines = 0
+
+            def find_spans(self, lines: list[str], frame_idx=None, on_batch_progress=None):
+                with timeline_lock:
+                    timeline.append("find_spans")
+                find_spans_calls.append(list(lines))
+                if on_batch_progress is not None:
+                    on_batch_progress(1, 1, len(lines), len(lines))
+                out: dict[str, list[tuple[int, int]]] = {}
+                email_start = shared_email_line.index("alex.chan@example.edu.hk")
+                secret_start = shared_secret_line.index("velvet-anchor-92")
+                for ln in lines:
+                    if ln == shared_email_line:
+                        # Should be deduplicated against Presidio's EMAIL_ADDRESS detection
+                        out[ln] = [(email_start, len(shared_email_line))]
+                    elif ln == shared_secret_line:
+                        out[ln] = [(secret_start, len(shared_secret_line))]
+                        self.spans_found += 1
+                    else:
+                        out[ln] = []
+                return out
+
+        def _guard_factory():
+            with timeline_lock:
+                timeline.append("guard_factory")
+            return _FakeBulkGuard()
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "deferred_guard.mp4"
+            ckpt = pathlib.Path(td) / "ckpt.jsonl"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (640, 240))
+            for i in range(6):
+                vw.write(np.full((240, 640, 3), i * 40, dtype=np.uint8))
+            vw.release()
+
+            with (
+                patch.object(rvp, "_lookup_optimal_ocr_workers", side_effect=_spy_lookup),
+                patch.object(rvp, "_lookup_ocr_vram_mb_per_worker", return_value=None),
+                patch.object(rvp, "_query_gpu_vram_mb", return_value=None),
+                patch.object(rvp, "extract_ocr_lines", side_effect=_fake_ocr),
+                patch.object(rvp._ManagedRapidOcrPool, "close", _spy_close),
+            ):
+                raw_segs, entity_counts, _ = rvp.process_video_frames_parallel(
+                    video_path=clip,
+                    analyzer=analyzer,
+                    entities=entities,
+                    ocr_lang="ch+en",
+                    padding_px=4,
+                    min_score=0.4,
+                    sample_fps=2.0,
+                    scene_threshold=12.0,
+                    no_sample=True,
+                    workers=0,
+                    preview_frames=False,
+                    preview_dir=pathlib.Path(td) / "prev",
+                    checkpoint_path=ckpt,
+                    resume=False,
+                    ocr_engine=rvp.OcrEngine.RAPIDOCR,
+                    use_cuda=True,
+                    static_mode=rvp.StaticMode.OFF,
+                    llm_guard=None,
+                    llm_guard_factory=_guard_factory,
+                    llm_guard_sig="fake-gemma|default",
+                    on_progress=events.append,
+                )
+
+            ckpt_lines = [
+                json.loads(line)
+                for line in ckpt.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+
+        # When llm_guard_factory is used lazily, OCR gets the full OCR-only VRAM budget
+        self.assertEqual(with_llm_guard_seen, [False])
+
+        # Exact chronological ordering: ALL OCR frames -> pool_close -> guard_factory -> find_spans
+        ocr_indices = [idx for idx, ev in enumerate(timeline) if ev.startswith("ocr_frame:")]
+        self.assertEqual(len(ocr_indices), 6)
+        pool_close_idx = timeline.index("pool_close")
+        guard_factory_idx = timeline.index("guard_factory")
+        find_spans_idx = timeline.index("find_spans")
+        self.assertGreater(pool_close_idx, max(ocr_indices))
+        self.assertGreater(guard_factory_idx, pool_close_idx)
+        self.assertGreater(find_spans_idx, guard_factory_idx)
+
+        # Single bulk find_spans() call with deduplicated unique lines across all 6 frames
+        self.assertEqual(len(find_spans_calls), 1)
+        unique_sent = find_spans_calls[0]
+        self.assertEqual(len(unique_sent), len(set(unique_sent)))
+        self.assertEqual(unique_sent.count(shared_email_line), 1)
+        self.assertEqual(unique_sent.count(shared_secret_line), 1)
+        self.assertEqual(len(unique_sent), 8)  # 2 shared lines + 6 per-frame notes
+
+        # Presidio-covered email must NOT be duplicated as LLM_PII
+        self.assertEqual(entity_counts.get("EMAIL_ADDRESS"), 6)
+        self.assertEqual(entity_counts.get(rvp.LLM_GUARD_ENTITY), 6)
+        self.assertEqual(len(raw_segs), sum(entity_counts.values()))
+        self.assertEqual(
+            sum(1 for seg in raw_segs if seg.entity_types == [rvp.LLM_GUARD_ENTITY]),
+            6,
+        )
+
+        # Checkpoint JSONL written AFTER Stage 1b must include both EMAIL_ADDRESS and LLM_PII
+        frame_records = ckpt_lines[1:]
+        self.assertEqual(len(frame_records), 6)
+        for rec in frame_records:
+            rec_types = [d["entity_type"] for d in rec["detections"]]
+            self.assertEqual(rec_types.count("EMAIL_ADDRESS"), 1)
+            self.assertEqual(rec_types.count(rvp.LLM_GUARD_ENTITY), 1)
+
+        # on_progress must emit event="llm_guard" updates (loading, start, batch, done)
+        guard_events = [e for e in events if e.get("event") == "llm_guard"]
+        self.assertGreaterEqual(len(guard_events), 4)
+        self.assertTrue(any(e.get("batch") == 1 and e.get("total_batches") == 1 for e in guard_events))
+
     def test_benchmark_ocr_worker_sweep_vram_cap_and_coresident_guard_budget(self) -> None:
         import time as _time
 
