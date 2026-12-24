@@ -97,6 +97,12 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
 
 > **Strict Benchmark-Before-Pick Rule:** Every selectable local model must be offered in Step 1's benchmark step, and **any model NOT benchmarked in Step 2 (or that failed/was skipped during Step 2) MUST NOT be offered for selection in Step 3** — unless the user explicitly chose **"Skip benchmark"** in Step 1.
 
+> **Always Show Estimated Time on Every Question (Computed, Never Guessed):** Every `ask_question` option across both Phase 1 and Phase 2 MUST display a concrete estimated duration computed **strictly from measured benchmark timings or exact sampling/header math** (`frames × ms/frame`, `chunks × ms/chunk`, `batches × ms/batch`, `total_frames × scan_ms_per_frame`) — **never hardcoded guesses or invented ranges**:
+> - **Step 1 (Benchmark):** If a per-machine cache already exists, note `cached lookup (0 frames decoded)`; if no cache exists yet, state that it measures `3 seeked frames / 3 audio chunks per model` (do not invent a wall-clock range before measuring).
+> - **Step 2b (`--scan-static`):** Show the computed decode-only scan duration (`total_frames × scan_ms_per_frame` from the benchmark).
+> - **Step 3 (Final settings):** Show the computed ETA on every OCR model, sampling/static mode (`Tile mode (exact)` once `--scan-static` has run, or exact `1.0 FPS` / `2.0 FPS` / `All frames` bounds if skipped), `--llm-guard`, and `--redact-audio`.
+> - **Step 5 & Step 6 (Phase 2):** Show the benchmark- or sampling-derived ETA for the VLM benchmark, optional `--scan-static`, and every VLM sampling mode (marking `keyframes` / `non-static` exact once `--scan-static` runs, or showing exact `0.5 / 1.0 / 2.0 FPS` / `All frames` bounds if skipped).
+
 ### Phase 1 — OCR & Guard Benchmark & Redaction (on `<input_video.mp4>`)
 
 1. **Ask User to Pick Phase 1 Candidate Models to Benchmark** (skip to Step 3 if the user already specified exact flags):
