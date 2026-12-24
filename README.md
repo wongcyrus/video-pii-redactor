@@ -189,10 +189,11 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--trace-output` | `<output_stem>_redaction_trace.{jsonl,perfetto.json}` | Optional path for the trace file (derives sibling `.jsonl`/`.perfetto.json` when `--trace-format both`; implies `--trace`). |
 | `--trace-format` | `both` | Trace output format: `jsonl`, `perfetto` (`ui.perfetto.dev`), or `both`. |
 | `--vlm-verify` | `false` | Run 100% offline **Gemma 4 E2B Vision** QA (`litert-lm`, auto GPU/CPU) on the rendered output video; records `vlm_verification` (timestamps & categories only, zero raw PII) in the audit report. Works after normal redaction and `--segments-json`. |
-| `--vlm-verify-mode` | `keyframes` | Frame selection for `--vlm-verify`: `keyframes` (scene changes), `sample` (at `--vlm-verify-fps`), `non-static` (all changed frames), or `all` (every frame). |
+| `--vlm-verify-only` | `false` | Standalone Phase 2 verification on an existing redacted video — skips OCR, Presidio, and FFmpeg. Updates `<base>_redaction_report.json` in place when present alongside `*_redacted.mp4`, otherwise writes `<stem>_vlm_verification.json`. |
+| `--vlm-verify-mode` | `keyframes` | Frame selection for `--vlm-verify` / `--vlm-verify-only`: `keyframes` (scene changes), `sample` (at `--vlm-verify-fps`), `non-static` (all changed frames), or `all` (every frame). |
 | `--vlm-verify-fps` | `1.0` | Sampling rate in FPS when `--vlm-verify-mode sample` is used (`0.1`–`30.0`). |
-| `--benchmark` | `false` | Calibrate 3 real frames per model on this machine, print measured `ms/frame` and local ETA tables for this video, and exit `0` without writing or modifying `_redacted.mp4` or `_redaction_report.json`. |
-| `--benchmark-models` | *(auto-detect)* | Comma-separated candidates for `--benchmark`: `v5-mobile`, `v5-server`, `tesseract`, `vlm`. |
+| `--benchmark` | `false` | Instant header metadata + 3-frame seek (`15%`, `50%`, `85%`) benchmark — zero full-video scan. Prints measured `ms/frame` and honest ETA tables (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `all frames`) and exits `0` without writing `_redacted.mp4` or `_redaction_report.json`. |
+| `--benchmark-models` | `v5-mobile,v5-server` | Comma-separated candidates for `--benchmark`: `v5-mobile`, `v5-server`, `tesseract`, `vlm` (pass `"vlm"` in Phase 2 on `<name>_redacted.mp4`). |
 | `--segments-json` | `None` | Skip OCR/Presidio entirely and render directly from a masking JSON file (either a full report dict with `"segments"` or a JSON list of segment objects). |
 
 ### Practical PowerShell Examples
@@ -232,20 +233,24 @@ python redact_video_pii.py .\lecture_recording.mp4 --ocr-engine tesseract
 python redact_video_pii.py .\lecture_recording.mp4 --sample --sample-fps 4.0 --scene-threshold 10.0
 ```
 
-**Quick hardware-adaptive benchmark & local ETA table (touches no output files):**
+**Phase 1 — Instant 3-frame seek OCR benchmark (zero full-video scan, touches no output files):**
 ```powershell
-python redact_video_pii.py .\lecture_recording.mp4 `
-  --benchmark `
-  --benchmark-models "v5-mobile,v5-server,vlm"
+python redact_video_pii.py .\lecture_recording.mp4 --benchmark
+# Or specify candidates explicitly:
+python redact_video_pii.py .\lecture_recording.mp4 --benchmark --benchmark-models "v5-mobile,v5-server,tesseract"
 ```
 
-**Zero-OCR fast re-render after editing the audit JSON (with 100% offline Gemma 4 Vision QA):**
+**Phase 2 — Instant VLM benchmark & standalone offline Gemma 4 Vision QA (no OCR or FFmpeg re-render):**
+```powershell
+python redact_video_pii.py .\lecture_recording_redacted.mp4 --benchmark --benchmark-models "vlm"
+python redact_video_pii.py .\lecture_recording_redacted.mp4 --vlm-verify-only --vlm-verify-mode keyframes
+```
+
+**Zero-OCR fast re-render after editing the audit JSON:**
 ```powershell
 python redact_video_pii.py .\lecture_recording.mp4 `
   --segments-json .\lecture_recording_redaction_report.json `
-  --output .\lecture_recording_final.mp4 `
-  --vlm-verify `
-  --vlm-verify-mode keyframes
+  --output .\lecture_recording_final.mp4
 ```
 
 ### Supported Entities
@@ -292,7 +297,7 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
 ## Outputs & Privacy-Safe Audit Schema
 
 - **`<name>_redacted.mp4`** *(or `--output`)* — Encoded with `h264_nvenc` (`-preset p4 -cq 20`) or `libx264` (`-preset medium -crf 20`; change either with `--cq`), `yuv420p`, `-movflags +faststart`, copied audio (`-c:a copy`), and source container metadata/chapters stripped.
-- **`<name>_redaction_report.json`** *(saved alongside the input video)* — Privacy-safe JSON audit log recording metadata, counts, timestamps, entity types, and bounding boxes. When `--llm-guard` is used, it includes `llm_guard` stats; when `--vlm-verify` is enabled, it includes `vlm_verification` (`model`, `runtime`, `mode`, `sample_fps`, `frames_checked`, `total_frames`, `passed`, and `flagged_frames` with `frame_idx`, `timestamp_sec`, and `categories` only). **Raw PII text is never written to the report.**
+- **`<name>_redaction_report.json`** *(saved alongside the input video)* — Privacy-safe JSON audit log recording metadata, counts, timestamps, entity types, and bounding boxes. When `--llm-guard` is used, it includes `llm_guard` stats; when `--vlm-verify` or `--vlm-verify-only` is enabled, it includes `vlm_verification` (`model`, `runtime`, `mode`, `sample_fps`, `frames_checked`, `total_frames`, `passed`, and `flagged_frames` with `frame_idx`, `timestamp_sec`, and `categories` only — if no `*_redaction_report.json` exists alongside `*_redacted.mp4`, `--vlm-verify-only` writes `<stem>_vlm_verification.json`). **Raw PII text is never written to the report.**
 - **`<name>_redaction_checkpoint.jsonl`** *(saved alongside the output video during execution)* — Incremental per-frame checkpoint enabling automatic `--resume` if interrupted; removed automatically once the final report is written.
 - **`<name>_redaction_trace.jsonl`** *(when `--trace` or `--trace-output` is passed with `--trace-format jsonl` or `both`)* — Privacy-safe local OpenTelemetry JSONL trace recording pipeline stage timings and scrubbed Google ADK spans (raw PII text stripped, basenames only; defaults to `<output_stem>_redaction_trace.jsonl`).
 - **`<name>_redaction_trace.perfetto.json`** *(when `--trace` or `--trace-output` is passed with `--trace-format perfetto` or `both`)* — Chrome Trace Event JSON with 3 named swimlanes (`01 Pipeline Stages`, `02 OCR & Presidio`, `03 Gemma 4 / Google ADK`) ready for drag-and-drop into [`https://ui.perfetto.dev`](https://ui.perfetto.dev) (100% client-side in your browser, zero raw PII; defaults to `<output_stem>_redaction_trace.perfetto.json`).

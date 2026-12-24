@@ -3585,70 +3585,51 @@ def _estimate_eta_str(frame_count: int, sec_per_frame: float) -> str:
     return _format_duration(frame_count * sec_per_frame)
 
 
-def _scan_video_profile(
+def _instant_seek_sample_frames(
     video_path: Path,
-    scene_threshold: float = 12.0,
-    static_refresh_frames: int = 120,
-    scene_cooldown_sec: float = 0.25,
-) -> tuple[int, float, float, int, int, list[np.ndarray]]:
+) -> tuple[int, float, float, int, int, list[int], list[np.ndarray]]:
     """
-    Fast 320x180 grayscale scan returning
-    (total_frames, fps, duration_sec, non_static_count, keyframe_count, sample_bgr_frames).
+    Read video header metadata and seek directly to 3 evenly spaced frames (15%, 50%, 85%)
+    without scanning or decoding the full video.
+    Returns (total_frames, fps, duration_sec, width, height, seek_indices, sample_bgr_frames).
     """
-    non_static_sel, total_frames, fps = _select_vlm_frame_indices(
-        video_path=video_path,
-        mode=VlmVerifyMode.NON_STATIC,
-        scene_threshold=scene_threshold,
-        static_refresh_frames=static_refresh_frames,
-        scene_cooldown_sec=scene_cooldown_sec,
-    )
-    keyframe_sel, _, _ = _select_vlm_frame_indices(
-        video_path=video_path,
-        mode=VlmVerifyMode.KEYFRAMES,
-        scene_threshold=scene_threshold,
-        static_refresh_frames=static_refresh_frames,
-        scene_cooldown_sec=scene_cooldown_sec,
-    )
-    duration_sec = total_frames / fps if total_frames > 0 else 0.0
-    non_static_indices = [idx for idx, _ in non_static_sel] or [0]
-    if len(non_static_indices) >= 3:
-        picks = [
-            non_static_indices[0],
-            non_static_indices[len(non_static_indices) // 2],
-            non_static_indices[-1],
-        ]
-    else:
-        picks = (non_static_indices + [non_static_indices[-1]] * 3)[:3]
-
-    wanted = set(picks)
-    frames_by_idx: dict[int, np.ndarray] = {}
     cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video file: {video_path}")
     try:
-        idx = 0
-        max_pick = max(wanted)
-        while idx <= max_pick:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        if fps <= 0:
+            fps = 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        duration_sec = total_frames / fps if total_frames > 0 else 0.0
+
+        if total_frames >= 3:
+            picks = [
+                min(total_frames - 1, max(0, int(total_frames * 0.15))),
+                min(total_frames - 1, max(0, int(total_frames * 0.50))),
+                min(total_frames - 1, max(0, int(total_frames * 0.85))),
+            ]
+        elif total_frames > 0:
+            picks = [min(total_frames - 1, i) for i in range(3)]
+        else:
+            picks = [0, 0, 0]
+
+        sample_frames: list[np.ndarray] = []
+        for idx in picks:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
             ret, frame = cap.read()
-            if not ret:
-                break
-            if idx in wanted:
-                frames_by_idx[idx] = frame
-            idx += 1
+            if ret and frame is not None:
+                sample_frames.append(frame)
     finally:
         cap.release()
 
-    sample_frames = [frames_by_idx[i] for i in picks if i in frames_by_idx]
     if not sample_frames:
-        sample_frames = [np.zeros((720, 1280, 3), dtype=np.uint8)]
+        sample_frames = [np.zeros((height or 720, width or 1280, 3), dtype=np.uint8)]
     while len(sample_frames) < 3:
         sample_frames.append(sample_frames[-1])
-    return (
-        total_frames,
-        fps,
-        duration_sec,
-        len(non_static_sel),
-        len(keyframe_sel),
-        sample_frames[:3],
-    )
+    return total_frames, fps, duration_sec, width, height, picks, sample_frames[:3]
 
 
 def run_hardware_benchmark(
@@ -3656,59 +3637,51 @@ def run_hardware_benchmark(
     models_arg: Optional[str] = None,
     use_gpu: bool = True,
     llm_guard_model: str = LLM_GUARD_DEFAULT_MODEL,
-    scene_threshold: float = 12.0,
-    static_refresh_frames: int = 120,
 ) -> None:
     """
-    Calibrate OCR and optional local VLM verifier speed on 3 real frames from
-    `video_path` (1 warm-up + 2 timed) and print privacy-safe Rich ETA tables.
-    Never modifies any redacted video or audit report.
+    Instant-seek hardware benchmark: reads header metadata + 3 evenly spaced frames
+    (1 warm-up + 2 timed, zero full-video decode!) and prints privacy-safe Rich ETA
+    tables without creating or modifying any redacted video or audit report.
     """
-    with console.status("[bold cyan]Scanning video profile (320x180 grayscale)...[/bold cyan]"):
-        total_frames, fps, duration_sec, non_static_count, keyframe_count, sample_frames = (
-            _scan_video_profile(
-                video_path=video_path,
-                scene_threshold=scene_threshold,
-                static_refresh_frames=static_refresh_frames,
-            )
-        )
+    total_frames, fps, duration_sec, width, height, picks, sample_frames = (
+        _instant_seek_sample_frames(video_path)
+    )
 
     if models_arg:
         requested = [m.strip().lower() for m in models_arg.split(",") if m.strip()]
     else:
         requested = ["v5-mobile", "v5-server"]
-        try:
-            resolve_litert_model_path(llm_guard_model)
-            requested.append("vlm")
-        except RuntimeError:
-            pass
-        if shutil.which("tesseract") is not None:
-            requested.append("tesseract")
 
     has_v3 = _has_rapidocr_v3()
-    cuda_ok = probe_rapidocr_cuda() if (use_gpu and any(m in ("v5-mobile", "v5-server") for m in requested)) else False
+    cuda_ok = (
+        probe_rapidocr_cuda()
+        if (use_gpu and any(m in ("v5-mobile", "v5-server") for m in requested))
+        else False
+    )
 
     console.print(
-        f"[bold]Video Profile:[/bold] {video_path.name} | "
+        f"[bold]Video Header:[/bold] {video_path.name} | {width}x{height} | "
         f"{duration_sec:.2f}s ({total_frames:,} frames @ {fps:.2f} fps) | "
-        f"non-static: [cyan]{non_static_count:,}[/cyan] | keyframes: [cyan]{keyframe_count:,}[/cyan]"
+        f"seeked 3 frames: {picks}"
     )
     console.print(
         f"[bold]Hardware Probe:[/bold] RapidOCR={'v3 (PP-OCRv5)' if has_v3 else 'v4 legacy'} | "
         f"CUDA={'enabled' if cuda_ok else 'CPU'} | requested={', '.join(requested)}"
     )
 
+    f_05fps = max(1, int(round(duration_sec * 0.5)))
     f_1fps = max(1, int(round(duration_sec * 1.0)))
     f_2fps = max(1, int(round(duration_sec * 2.0)))
-    f_05fps = max(1, int(round(duration_sec * 0.5)))
+    f_est_15 = max(1, int(round(total_frames * 0.15)))
 
-    ocr_table = Table(title="OCR Model Benchmark & Local ETA (1 warm-up + 2 timed frames)")
+    ocr_table = Table(title="OCR Model Benchmark & Local ETA (3-frame seek: 1 warm-up + 2 timed)")
     ocr_table.add_column("Model", style="bold")
     ocr_table.add_column("Backend")
     ocr_table.add_column("Avg ms/frame", justify="right")
-    ocr_table.add_column(f"All non-static ({non_static_count:,})", justify="right")
-    ocr_table.add_column(f"2.0 FPS ({f_2fps:,})", justify="right")
     ocr_table.add_column(f"1.0 FPS ({f_1fps:,})", justify="right")
+    ocr_table.add_column(f"2.0 FPS ({f_2fps:,})", justify="right")
+    ocr_table.add_column(f"~15% non-static est. ({f_est_15:,})", justify="right")
+    ocr_table.add_column(f"All frames worst-case ({total_frames:,})", justify="right")
     ocr_rows = 0
 
     for name in requested:
@@ -3732,17 +3705,18 @@ def run_hardware_benchmark(
                     f"PP-OCRv5 {tier}" if has_v3 else f"PP-OCRv4 legacy ({tier})",
                     backend_label,
                     f"{avg_s * 1000.0:.1f}",
-                    _estimate_eta_str(non_static_count, avg_s),
-                    _estimate_eta_str(f_2fps, avg_s),
                     _estimate_eta_str(f_1fps, avg_s),
+                    _estimate_eta_str(f_2fps, avg_s),
+                    _estimate_eta_str(f_est_15, avg_s),
+                    _estimate_eta_str(total_frames, avg_s),
                 )
                 ocr_rows += 1
             except Exception as exc:
-                ocr_table.add_row(name, f"error: {type(exc).__name__}", "-", "-", "-", "-")
+                ocr_table.add_row(name, f"error: {type(exc).__name__}", "-", "-", "-", "-", "-")
                 ocr_rows += 1
         elif name == "tesseract":
             if shutil.which("tesseract") is None:
-                ocr_table.add_row("tesseract", "not installed", "-", "-", "-", "-")
+                ocr_table.add_row("tesseract", "not installed", "-", "-", "-", "-", "-")
                 ocr_rows += 1
                 continue
             try:
@@ -3758,13 +3732,14 @@ def run_hardware_benchmark(
                     f"tesseract ({t_lang})",
                     "CPU",
                     f"{avg_s * 1000.0:.1f}",
-                    _estimate_eta_str(non_static_count, avg_s),
-                    _estimate_eta_str(f_2fps, avg_s),
                     _estimate_eta_str(f_1fps, avg_s),
+                    _estimate_eta_str(f_2fps, avg_s),
+                    _estimate_eta_str(f_est_15, avg_s),
+                    _estimate_eta_str(total_frames, avg_s),
                 )
                 ocr_rows += 1
             except Exception as exc:
-                ocr_table.add_row("tesseract", f"error: {type(exc).__name__}", "-", "-", "-", "-")
+                ocr_table.add_row("tesseract", f"error: {type(exc).__name__}", "-", "-", "-", "-", "-")
                 ocr_rows += 1
 
     if ocr_rows:
@@ -3839,12 +3814,11 @@ def run_hardware_benchmark(
                 vlm_table.add_column(f"Reused conv ({reused_s * 1000.0:.0f} ms/fr)", justify="right")
                 vlm_table.add_column(f"Fresh conv ({fresh_s * 1000.0:.0f} ms/fr)", justify="right")
                 for label, cnt in (
-                    ("keyframes", keyframe_count),
                     ("0.5 FPS", f_05fps),
                     ("1.0 FPS", f_1fps),
                     ("2.0 FPS", f_2fps),
-                    ("non-static", non_static_count),
-                    ("all", total_frames),
+                    ("~15% non-static (est.)", f_est_15),
+                    ("All frames", total_frames),
                 ):
                     vlm_table.add_row(
                         label,
@@ -3853,6 +3827,10 @@ def run_hardware_benchmark(
                         _estimate_eta_str(cnt, fresh_s),
                     )
                 console.print(vlm_table)
+                console.print(
+                    "[dim]Note: 'keyframes' frame count depends on scene transitions in this video "
+                    "(not scanned during instant 3-frame benchmark).[/dim]"
+                )
             finally:
                 if conv is not None:
                     try:
@@ -4053,6 +4031,11 @@ def main(
         "--vlm-verify",
         help="Run 100% local Gemma 4 E2B Vision QA on the rendered output video (zero cloud egress).",
     ),
+    vlm_verify_only: bool = typer.Option(
+        False,
+        "--vlm-verify-only",
+        help="Run local Gemma 4 Vision verification directly on an existing redacted video without running OCR or FFmpeg.",
+    ),
     vlm_verify_mode: VlmVerifyMode = typer.Option(
         VlmVerifyMode.KEYFRAMES,
         "--vlm-verify-mode",
@@ -4069,12 +4052,12 @@ def main(
     benchmark: bool = typer.Option(
         False,
         "--benchmark",
-        help="Measure local OCR/VLM speed on 3 real frames and print ETA tables without rendering.",
+        help="Instant header + 3-frame seek OCR/VLM benchmark printing ETA tables without full-video scan or rendering.",
     ),
     benchmark_models: Optional[str] = typer.Option(
         None,
         "--benchmark-models",
-        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,vlm.",
+        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,vlm (defaults to v5-mobile,v5-server).",
     ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
@@ -4084,9 +4067,67 @@ def main(
             models_arg=benchmark_models,
             use_gpu=use_gpu,
             llm_guard_model=llm_guard_model,
-            scene_threshold=scene_threshold,
-            static_refresh_frames=static_refresh_frames,
         )
+        return
+
+    if vlm_verify_only:
+        trace_enabled = trace or (trace_output is not None)
+        jsonl_trace_path, perfetto_trace_path = _resolve_trace_paths(
+            output_video=input_video,
+            trace_output=trace_output,
+            trace_format=trace_format,
+        )
+        vlm_try_gpu = use_gpu and (shutil.which("nvidia-smi") is not None)
+        with _trace_session(
+            trace_enabled,
+            jsonl_path=jsonl_trace_path,
+            perfetto_path=perfetto_trace_path,
+        ) as (tracer, active_jsonl_path, active_perfetto_path):
+            vlm_report = verify_video_with_local_vlm(
+                video_path=input_video,
+                model=llm_guard_model,
+                try_gpu=vlm_try_gpu,
+                mode=vlm_verify_mode,
+                sample_fps=vlm_verify_fps,
+                scene_threshold=scene_threshold,
+                static_refresh_frames=static_refresh_frames,
+                tracer=tracer,
+            )
+
+        updated_path: Path
+        candidate_report = (
+            input_video.with_name(f"{input_video.stem[: -len('_redacted')]}_redaction_report.json")
+            if input_video.stem.endswith("_redacted")
+            else None
+        )
+        if candidate_report is not None and candidate_report.is_file():
+            existing = AuditReport.model_validate_json(
+                candidate_report.read_text(encoding="utf-8")
+            )
+            existing.vlm_verification = vlm_report
+            candidate_report.write_text(existing.model_dump_json(indent=2), encoding="utf-8")
+            updated_path = candidate_report
+        else:
+            updated_path = input_video.with_name(f"{input_video.stem}_vlm_verification.json")
+            updated_path.write_text(vlm_report.model_dump_json(indent=2), encoding="utf-8")
+
+        status_label = (
+            "[bold green]PASSED[/bold green]"
+            if vlm_report.passed
+            else "[bold yellow]FLAGGED[/bold yellow]"
+        )
+        console.print(
+            f"[bold]Local VLM QA:[/bold] {status_label} ({vlm_report.frames_checked} frames, "
+            f"{vlm_report.runtime})"
+        )
+        console.print(f"  Report Updated: {updated_path}")
+        if active_jsonl_path is not None:
+            console.print(f"  OTel Trace (JSONL):    {active_jsonl_path}")
+        if active_perfetto_path is not None:
+            console.print(f"  OTel Trace (Perfetto): {active_perfetto_path}")
+        for ff in vlm_report.flagged_frames:
+            cats = ", ".join(ff.categories) if ff.categories else "pii"
+            console.print(f"    Flagged frame {ff.frame_idx} (t={ff.timestamp_sec:.2f}s): {cats}")
         return
 
     output_video = output or input_video.with_name(f"{input_video.stem}_redacted.mp4")

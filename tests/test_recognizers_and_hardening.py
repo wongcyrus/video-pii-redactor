@@ -641,6 +641,7 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
         self.assertEqual(help_res.exit_code, 0)
         for flag in (
             "--vlm-verify",
+            "--vlm-verify-only",
             "--vlm-verify-mode",
             "--vlm-verify-fps",
             "--benchmark",
@@ -651,6 +652,47 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             clip = pathlib.Path(td) / "bench.mp4"
             self._write_scene_clip(clip)
+            total, fps, dur, w, h, picks, frames = rvp._instant_seek_sample_frames(clip)
+            self.assertEqual(total, 10)
+            self.assertEqual((w, h), (320, 180))
+            self.assertEqual(len(picks), 3)
+            self.assertEqual(picks, [1, 5, 8])
+            self.assertEqual(len(frames), 3)
+            # Confirm instant seek calls cap.set(CAP_PROP_POS_FRAMES, ...) exactly 3 times
+            # and reads ONLY 3 frames (never scans all 10 frames!).
+            real_vc = cv2.VideoCapture
+            reads = 0
+            seeks = 0
+
+            class CountingCap:
+                def __init__(self, path):
+                    self._cap = real_vc(path)
+
+                def isOpened(self):
+                    return self._cap.isOpened()
+
+                def get(self, prop):
+                    return self._cap.get(prop)
+
+                def set(self, prop, val):
+                    nonlocal seeks
+                    if prop == cv2.CAP_PROP_POS_FRAMES:
+                        seeks += 1
+                    return self._cap.set(prop, val)
+
+                def read(self):
+                    nonlocal reads
+                    reads += 1
+                    return self._cap.read()
+
+                def release(self):
+                    return self._cap.release()
+
+            with patch.object(rvp.cv2, "VideoCapture", side_effect=CountingCap):
+                rvp._instant_seek_sample_frames(clip)
+            self.assertEqual(seeks, 3)
+            self.assertEqual(reads, 3)
+
             with patch.object(rvp, "run_hardware_benchmark") as mock_bench:
                 res = runner.invoke(
                     rvp.app,
@@ -660,6 +702,82 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             mock_bench.assert_called_once()
             self.assertFalse((pathlib.Path(td) / "bench_redacted.mp4").exists())
             self.assertFalse((pathlib.Path(td) / "bench_redaction_report.json").exists())
+
+    def test_vlm_verify_only_skips_ocr_ffmpeg_and_updates_report(self) -> None:
+        from typer.testing import CliRunner
+
+        runner = CliRunner()
+        fake_vlm_report = rvp.VlmVerificationReport(
+            model="gemma-4-E2B-it",
+            runtime="litert-lm (gpu/gpu)",
+            mode="keyframes",
+            frames_checked=3,
+            total_frames=10,
+            passed=True,
+            flagged_frames=[],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            # Case 1: *_redacted.mp4 with existing *_redaction_report.json updates in place
+            redacted = td_path / "demo_redacted.mp4"
+            self._write_scene_clip(redacted)
+            report_path = td_path / "demo_redaction_report.json"
+            base_report = rvp.AuditReport(
+                generated_at_utc="2026-12-24T00:00:00+00:00",
+                mode=rvp.RedactionMode.BOX,
+                encoder="libx264",
+                ocr_languages="ch+en",
+                padding_px=6,
+                sample_fps=2.0,
+                scene_threshold=12.0,
+                video=rvp.VideoMetadata(
+                    input_file="demo.mp4",
+                    output_file="demo_redacted.mp4",
+                    width=320,
+                    height=180,
+                    fps=10.0,
+                    duration_sec=1.0,
+                    total_frames=10,
+                    sampled_frames=3,
+                ),
+                entity_summary={},
+                total_redaction_segments=0,
+                segments=[],
+            )
+            report_path.write_text(base_report.model_dump_json(indent=2), encoding="utf-8")
+
+            with (
+                patch.object(rvp, "verify_video_with_local_vlm", return_value=fake_vlm_report) as mock_vlm,
+                patch.object(rvp, "process_video_frames_parallel") as mock_ocr,
+                patch.object(rvp, "render_redacted_video") as mock_ffmpeg,
+            ):
+                res = runner.invoke(
+                    rvp.app,
+                    [str(redacted), "--vlm-verify-only", "--vlm-verify-mode", "keyframes"],
+                )
+            self.assertEqual(res.exit_code, 0, res.output)
+            mock_vlm.assert_called_once()
+            mock_ocr.assert_not_called()
+            mock_ffmpeg.assert_not_called()
+            updated = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(updated["vlm_verification"]["passed"])
+            self.assertEqual(updated["vlm_verification"]["frames_checked"], 3)
+
+            # Case 2: standalone video without matching report writes *_vlm_verification.json
+            standalone = td_path / "standalone.mp4"
+            self._write_scene_clip(standalone)
+            with (
+                patch.object(rvp, "verify_video_with_local_vlm", return_value=fake_vlm_report),
+                patch.object(rvp, "process_video_frames_parallel") as mock_ocr2,
+                patch.object(rvp, "render_redacted_video") as mock_ffmpeg2,
+            ):
+                res2 = runner.invoke(rvp.app, [str(standalone), "--vlm-verify-only"])
+            self.assertEqual(res2.exit_code, 0, res2.output)
+            mock_ocr2.assert_not_called()
+            mock_ffmpeg2.assert_not_called()
+            sidecar = td_path / "standalone_vlm_verification.json"
+            self.assertTrue(sidecar.is_file())
+            self.assertTrue(json.loads(sidecar.read_text(encoding="utf-8"))["passed"])
 
 
 if __name__ == "__main__":
