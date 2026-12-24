@@ -3181,6 +3181,7 @@ def process_video_frames_parallel(
     ocr_model: OcrModel | str = OcrModel.AUTO,
     redact_qr: bool = True,
     redact_faces: bool = False,
+    on_progress: Optional[object] = None,
 ) -> tuple[list[RedactionSegment], dict[str, int], VideoMetadata]:
     """
     Stream frames from `video_path` (all frames when `no_sample=True`, or
@@ -3230,6 +3231,7 @@ def process_video_frames_parallel(
     ] = {}
     ocr_frames_processed = 0
     roi_ocr_frames = 0
+    running_detections = 0
     raw_frame_results: list[tuple[int, float, Optional[tuple[int, int, int, int]], list[FrameDetection]]] = []
     entity_counts: dict[str, int] = {}
 
@@ -3324,7 +3326,7 @@ def process_video_frames_parallel(
             ckpt_file.flush()
 
     def _drain_completed(done_futures: Iterable[Future[tuple[list[tuple[str, list[OcrToken]]], int, int]]]) -> None:
-        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight, ocr_frames_processed, roi_ocr_frames
+        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight, ocr_frames_processed, roi_ocr_frames, running_detections
         for fut in done_futures:
             f_idx, ts, detect_img, preview_img, roi_box = in_flight.pop(fut)
             ocr_lines, ocr_start_ns, ocr_end_ns = fut.result()
@@ -3417,7 +3419,25 @@ def process_video_frames_parallel(
                     preview_dir=preview_dir,
                 )
             raw_frame_results.append((f_idx, ts, roi_box, detections))
+            running_detections += len(detections)
             tune_window_done += 1
+            if on_progress is not None and (
+                total_frames <= 30 or ocr_frames_processed % 10 == 0
+            ):
+                try:
+                    on_progress(
+                        {
+                            "stage": "video_ocr",
+                            "frames_done": frame_idx,
+                            "total_frames": total_frames,
+                            "ocr_frames": ocr_frames_processed,
+                            "roi_frames": roi_ocr_frames,
+                            "static_reused": len(reused_from),
+                            "detections": running_detections,
+                        }
+                    )
+                except Exception:
+                    pass
             if ckpt_file is not None:
                 ckpt_file.write(
                     json.dumps(
@@ -3734,6 +3754,21 @@ def process_video_frames_parallel(
         total_frames=frame_idx,
         sampled_frames=n_processed,
     )
+    if on_progress is not None:
+        try:
+            on_progress(
+                {
+                    "stage": "video_ocr",
+                    "frames_done": frame_idx,
+                    "total_frames": max(total_frames, frame_idx),
+                    "ocr_frames": ocr_frames_processed,
+                    "roi_frames": roi_ocr_frames,
+                    "static_reused": len(reused_from),
+                    "detections": len(raw_segments),
+                }
+            )
+        except Exception:
+            pass
     return raw_segments, entity_counts, metadata
 
 
@@ -4376,6 +4411,7 @@ def detect_audio_pii_with_gemma(
     conv_reset_chunks: int = _AUDIO_CONV_RESET_CHUNKS,
     tracer: Optional[object] = None,
     engine_factory=None,
+    on_progress: Optional[object] = None,
 ) -> AudioRedactionReport:
     """
     Detect spoken PII time windows locally using Google ADK + LiteRT-LM +
@@ -4496,6 +4532,22 @@ def detect_audio_pii_with_gemma(
                                 raw_flagged.append((t0, t1, cats))
                         else:
                             raw_flagged.append((t0, t1, cats))
+                    if on_progress is not None:
+                        try:
+                            flagged_now = bool(has_pii and cats)
+                            on_progress(
+                                {
+                                    "stage": "audio_pii",
+                                    "chunk_idx": chunk_idx,
+                                    "total_chunks": len(chunks),
+                                    "t_start": round(t0, 2),
+                                    "t_end": round(t1, 2),
+                                    "flagged": flagged_now,
+                                    "categories": list(cats) if flagged_now else [],
+                                }
+                            )
+                        except Exception:
+                            pass
                     progress.update(task_id, advance=1)
         finally:
             if adk_runner is not None:
@@ -4671,6 +4723,7 @@ def render_redacted_video(
     mute_audio: bool = False,
     audio_segments: Optional[list[AudioRedactionSegment]] = None,
     audio_mode: AudioRedactMode = AudioRedactMode.MUTE,
+    on_progress: Optional[object] = None,
 ) -> None:
     """Execute FFmpeg to render the redacted video (copying, stripping, or surgically redacting audio)."""
     output_video.parent.mkdir(parents=True, exist_ok=True)
@@ -4727,6 +4780,11 @@ def render_redacted_video(
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg copy failed:\n{res.stderr}")
+        if on_progress is not None:
+            try:
+                on_progress({"stage": "ffmpeg_render", "percent": 100})
+            except Exception:
+                pass
         return
 
     script_parts: list[str] = []
@@ -4790,6 +4848,7 @@ def render_redacted_video(
         start_wall = time.monotonic()
         last_log_t = start_wall
         last_pct = 0.0
+        next_milestone = 20
         with Progress(
             SpinnerColumn(),
             TextColumn("[bold green]Rendering video (FFmpeg)[/bold green]"),
@@ -4814,6 +4873,13 @@ def render_redacted_video(
                     progress.update(task_id, completed=total_ms)
                     last_pct = 100.0
 
+                while on_progress is not None and next_milestone <= 100 and last_pct >= next_milestone:
+                    try:
+                        on_progress({"stage": "ffmpeg_render", "percent": next_milestone})
+                    except Exception:
+                        pass
+                    next_milestone += 20
+
                 now = time.monotonic()
                 if not console.is_terminal and (now - last_log_t) >= 5.0:
                     elapsed = now - start_wall
@@ -4837,6 +4903,11 @@ def render_redacted_video(
             proc.stderr.close()
         if retcode != 0:
             raise RuntimeError(f"FFmpeg rendering failed:\n{stderr_text}")
+        if on_progress is not None and next_milestone <= 100:
+            try:
+                on_progress({"stage": "ffmpeg_render", "percent": 100})
+            except Exception:
+                pass
     finally:
         script_path.unlink(missing_ok=True)
 
@@ -5088,6 +5159,7 @@ def verify_video_with_local_vlm(
     engine_factory=None,
     redact_faces: bool = False,
     frame_indices: Optional[list[int]] = None,
+    on_progress: Optional[object] = None,
 ) -> VlmVerificationReport:
     """
     Inspect selected frames of the rendered video locally using Google ADK +
@@ -5196,7 +5268,25 @@ def verify_video_with_local_vlm(
                                             categories=cats,
                                         )
                                     )
-                        checked += 1
+                            checked += 1
+                            if on_progress is not None:
+                                try:
+                                    flagged_now = bool(has_pii and cats)
+                                    on_progress(
+                                        {
+                                            "stage": "vlm_qa",
+                                            "checked": checked,
+                                            "total": len(selected),
+                                            "frame_idx": f_idx,
+                                            "timestamp_sec": ts_sec,
+                                            "flagged": flagged_now,
+                                            "categories": list(cats) if flagged_now else [],
+                                        }
+                                    )
+                                except Exception:
+                                    pass
+                        else:
+                            checked += 1
                         progress.update(task_id, advance=1)
                     f_idx += 1
         finally:

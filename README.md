@@ -36,11 +36,27 @@ To handle high-framerate screen recordings efficiently without missing small edi
 The pipeline is also exposed as an idiomatic **Google ADK** multi-agent workflow at [`adk_redactor/agent.py`](adk_redactor/agent.py) (`root_agent`, ready for live browser inspection with **`.\\.venv\\Scripts\\adk.exe web`** — zero heavy model loading at import time):
 
 - **`SequentialAgent` (`video_pii_redaction_workflow`)** orchestrating:
-  1. **`ParallelAgent` (`multimodal_scan_stage`)** — Runs `video_ocr_guard_agent` || `audio_pii_agent` concurrently when `--redact-audio` and `--parallel-audio` are enabled (and the cached `parallel` probe confirms speedup; otherwise runs sequentially).
-  2. **`BaseAgent` (`ffmpeg_render_agent`)** — Renders `<name>_redacted.mp4` and `<name>_redaction_report.json` from `session.state`.
-  3. **`LoopAgent` (`self_heal_verify_loop`, `--self-heal`, `max_iterations=2`)** — Runs `vlm_qa_agent` (exits cleanly via `escalate=True` when zero frames are flagged) → `redaction_refiner_agent` (targeted `2.0×` high-sensitivity re-OCR + adjacent-frame `f-1`/`f+1` check + fast `--segments-json` re-render) → targeted re-verify of only previously flagged frames.
+  1. **`BaseAgent` (`intake_config_agent`)** — Parses the `.mp4` path (quoted or unquoted Windows paths with spaces) and optional CLI flags from chat input, reads video header metadata, and shows a usage guide if no valid `.mp4` is supplied.
+  2. **`ParallelAgent` (`multimodal_scan_stage`)** — Runs `video_ocr_guard_agent` || `audio_pii_agent` concurrently when `--redact-audio` and `--parallel-audio` are enabled (and the cached `parallel` probe confirms speedup; otherwise runs sequentially).
+  3. **`BaseAgent` (`ffmpeg_render_agent`)** — Renders `<name>_redacted.mp4` and `<name>_redaction_report.json` from `session.state`.
+  4. **`LoopAgent` (`self_heal_verify_loop`, `--self-heal`, `max_iterations=2`)** — Runs `vlm_qa_agent` (exits cleanly via `escalate=True` when zero frames are flagged) → `redaction_refiner_agent` (targeted `2.0×` high-sensitivity re-OCR + adjacent-frame `f-1`/`f+1` check + fast `--segments-json` re-render) → targeted re-verify of only previously flagged frames.
 - **Shared ADK Model Callbacks**: `before_model_callback` enforces the strict offline-only model policy (blocks remote `http://`/`https://` URLs) and short-circuits LiteRT-LM on cache hits; `after_model_callback` tracks JSON validation / parse-failure counts without logging any raw PII or binary payload.
 - **Live Stage Progress Banners**: Rich `[Stage 1/N]` banners display the active ADK agent name, backend, elapsed time, and counts throughout execution.
+
+#### Live Browser Execution (`adk web`)
+
+Launch the local ADK web UI to run the **real** end-to-end pipeline and watch frame-by-frame OCR, chunk-by-chunk audio PII, FFmpeg milestone, and VLM-frame ADK `Event`s stream live without freezing:
+
+```powershell
+.\.venv\Scripts\adk.exe web
+```
+
+1. Select **`adk_redactor`** in the left dropdown.
+2. Paste a local `.mp4` path plus any optional flags, for example:
+   ```text
+   .\lecture_recording.mp4 --ocr-model mobile --sample-fps 2.0 --llm-guard --redact-audio --self-heal
+   ```
+3. Watch live privacy-safe `Event`s stream continuously across `intake_config_agent`, `video_ocr_guard_agent`, `audio_pii_agent`, `ffmpeg_render_agent`, and `vlm_qa_agent` (zero raw PII text, PNG bytes, WAV bytes, or transcripts ever appear in events or `session.state`).
 
 ---
 
@@ -393,7 +409,7 @@ Run the recognizer, hardening, and zero-mock end-to-end sample-image test suite 
 ```
 
 - `tests/test_recognizers_and_hardening.py` — Unit & regression tests for regex boundaries, explicit `global_regex_flags`, HKID Mod-11 validation, `SECRET_KEY`, loopback IP filtering, static-frame refresh, tracing scrubber, `--benchmark`, and `--vlm-verify`.
-- `tests/test_sample_image_redaction.py` — Real end-to-end tests (`55` tests total across the suite, actual `RapidOCR` `v5-mobile` + Presidio + `cv2.QRCodeDetector` + Haar cascade + FFmpeg render, zero mocks) covering a synthetic `1600×1100` dashboard (all 16 always-on PII categories, 6 negative controls, pure-Python ISO Version-1 QR code, and fictional `tests/fixtures/sample_face.png`) plus a `1600×1000` dark-mode VS Code `.env.local` / terminal secrets fixture (`AIza`, `AKIA`, `ghp_`, `github_pat_`, `sk-proj-`, `xoxb-`, JWT, `Bearer`, `DB_PASSWORD`, non-loopback IPv4, and negative controls).
+- `tests/test_sample_image_redaction.py` — Real end-to-end tests (`57` tests total across the suite, actual `RapidOCR` `v5-mobile` + Presidio + `cv2.QRCodeDetector` + Haar cascade + FFmpeg render, zero mocks) covering a synthetic `1600×1100` dashboard (all 16 always-on PII categories, 6 negative controls, pure-Python ISO Version-1 QR code, and fictional `tests/fixtures/sample_face.png`) plus a `1600×1000` dark-mode VS Code `.env.local` / terminal secrets fixture (`AIza`, `AKIA`, `ghp_`, `github_pat_`, `sk-proj-`, `xoxb-`, JWT, `Bearer`, `DB_PASSWORD`, non-loopback IPv4, and negative controls).
 - `tests/test_sample_audio_redaction.py` — Unit tests for RMS VAD chunking and FFmpeg mute/bleep filtergraphs, plus a real end-to-end synthetic-audio test (Windows `System.Speech` TTS 2-phrase WAV muxed to `.mp4` → actual `litert-lm` + `gemma-4-E2B-it` native audio PII detection → real FFmpeg `mute` & 1 kHz `bleep` verification, zero mocks).
 - `tests/test_static_frame_enhancements.py` — Zero-mock tests for `960×540` BGR `8×6` tile-grid diff (small 12px email & compact 3-char Chinese name), real `RapidOCR` `v5-mobile` Dirty-ROI partial OCR on a 3-frame `1280×720` video with shifting face + new `HKID`, retroactive static-run backfill, 1-frame motion gap bridging, and `StaticMode.OFF`.
-- `tests/test_adk_workflow_and_eval.py` — Tests for shared ADK `before_model_callback` / `after_model_callback`, cached `parallel` OCR || Audio probe, `adk_redactor.agent.root_agent` `SequentialAgent` / `ParallelAgent` / `LoopAgent` workflow & self-healing loop, and schema validation of the reproducible zero-PII ADK EvalSet at `evals/pii_guard.evalset.json` (loadable by `google.adk.evaluation.eval_set.EvalSet`).
+- `tests/test_adk_workflow_and_eval.py` — Tests for shared ADK `before_model_callback` / `after_model_callback`, cached `parallel` OCR || Audio probe, `adk_redactor.agent.root_agent` `SequentialAgent` / `ParallelAgent` / `LoopAgent` workflow & self-healing loop, real zero-mock `hooks=None` end-to-end live-streaming `root_agent` execution (`adk web` mode) + per-frame VLM / per-chunk audio streaming, and schema validation of the reproducible zero-PII ADK EvalSet at `evals/pii_guard.evalset.json` (loadable by `google.adk.evaluation.eval_set.EvalSet`).
