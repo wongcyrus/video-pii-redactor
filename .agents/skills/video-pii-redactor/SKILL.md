@@ -162,13 +162,21 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    Keep these defaults unless the user asks to change them: `--gpu` (auto CUDA/NVENC with CPU fallback; `--no-gpu` forces CPU), `--workers 0` (auto-tune), and `--resume` (automatic checkpoint resume). For `--llm-guard-prompt`, copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists following the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol).
 
 4. **Run Redaction**:
-   - **If the user chose `Run in Google ADK Web UI (adk web)`** (or asked to watch live in the browser):
+   - **If the user chose `Run in Google ADK Web UI (adk web)`** (or asked to watch live in the browser) — **NEVER ask the user to copy-paste or manually run a command in `adk web`!** Always launch it programmatically:
      1. Check if port `8000` is already listening; if not, start `.\.venv\Scripts\adk.exe web --port 8000` in the background (`IsDaemon: true`).
-     2. **Always give the user the clickable browser link** [`http://127.0.0.1:8000`](http://127.0.0.1:8000), instruct them to select **`adk_redactor`**, and provide the **exact ready-to-paste prompt line** containing their chosen `<input_video.mp4>` path and Step 3 flags, e.g.:
-        ```text
-        "<input_video.mp4>" --ocr-model <mobile|server> [--sample-fps 2.0] [--llm-guard] [--redact-audio --parallel-audio] [--self-heal]
+     2. Create a live ADK session via `POST http://127.0.0.1:8000/apps/adk_redactor/users/user/sessions` (using `userId="user"` so it appears directly in the ADK Web UI) and immediately trigger the run via `POST http://127.0.0.1:8000/run_sse` in a background task with:
+        ```json
+        {
+          "appName": "adk_redactor",
+          "userId": "user",
+          "sessionId": "<session_id>",
+          "newMessage": {
+            "role": "user",
+            "parts": [{"text": "<video_path_and_step3_flags>"}]
+          }
+        }
         ```
-        so they can watch live ADK `Event`s, state deltas, and traces stream in real time.
+     3. Immediately give the user the **direct clickable live session link** `http://127.0.0.1:8000/dev-ui/?app=adk_redactor&session=<session_id>` so they only click once to watch live Events, State, and Traces stream in real time (zero typing, zero copy-paste), while the agent waits for the background task to finish and then summarizes the final outputs below.
    - **If the user chose `Run in CLI terminal`**:
      Execute from the workspace root (prefer `.venv\Scripts\python.exe` if `.venv` exists):
      ```powershell
