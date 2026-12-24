@@ -91,7 +91,7 @@ Before running redaction, verify and ensure every required dependency is install
 
 ## Procedure
 
-> **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **government IDs** (HKID w/ Mod-11, US SSN, Passport/Driver's License/National ID), **emails**, **phone numbers**, **credit cards / IBANs**, **API keys / secrets / tokens**, **non-loopback IP addresses**, **dates of birth** (label-gated), **street addresses**, **personal usernames**, **QR codes** (ON by default), and optional **faces**, **surgical voice PII muting/bleeping** (`--redact-audio`, powered by Google LiteRT-LM + Gemma 4 E2B native audio — zero Whisper needed!), or **full audio stripping** (`--mute-audio`). **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), UI dates/timestamps (e.g., `Tue 12/22/2026 2:33 PM`), loopback `127.0.0.1`, generic URLs, UI labels, or normal code/terminal output.
+> **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **government IDs** (HKID w/ Mod-11, US SSN, Passport/Driver's License/National ID), **emails**, **phone numbers**, **credit cards / IBANs**, **API keys / secrets / tokens**, **non-loopback IP addresses**, **dates of birth** (label-gated), **street addresses**, **personal usernames**, **QR codes** (ON by default), and optional **faces**, **surgical voice PII muting/bleeping** (`--redact-audio`, powered by Google ADK + LiteRT-LM + Gemma 4 E2B native audio via the unified multimodal adapter — zero Whisper needed, emits scrubbed `audio.chunk`/`audio.refine` ADK spans under `--trace`), or **full audio stripping** (`--mute-audio`). **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), UI dates/timestamps (e.g., `Tue 12/22/2026 2:33 PM`), loopback `127.0.0.1`, generic URLs, UI labels, or normal code/terminal output.
 
 Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run data, never decode the whole video during `--benchmark`, and never ask for VLM verification sampling before `<name>_redacted.mp4` exists.
 
@@ -191,7 +191,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      - `sample` *(`--vlm-verify-fps 0.5 / 1.0 / 2.0`)*
      - `non-static` *(all changed frames; exact count & ETA once `--scan-static` runs)*
      - `all` *(every raw frame)*
-   - Run standalone verification on `<name>_redacted.mp4` (**no OCR, no Presidio, no FFmpeg re-render**):
+   - Run standalone verification on `<name>_redacted.mp4` (**no OCR, no Presidio, no FFmpeg re-render**; runs via the unified **Google ADK + LiteRT-LM** multimodal adapter with 12-turn conversation reuse, emitting scrubbed `vlm.frame` ADK spans when `--trace` is passed):
      ```powershell
      python redact_video_pii.py "<name>_redacted.mp4" --vlm-verify-only --vlm-verify-mode <keyframes|sample|non-static|all> [--vlm-verify-fps <rate>]
      ```

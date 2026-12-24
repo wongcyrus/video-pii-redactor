@@ -91,12 +91,20 @@ _TRACE_SCRUB_SUBSTRINGS = (
     "body",
     "ocr_text",
     "input_text",
+    "inline_data",
+    "audio_bytes",
+    "image_bytes",
+    "base64",
+    "transcript",
 )
 _TRACE_SCRUB_PREFIXES = (
     "gen_ai.prompt",
     "gen_ai.completion",
+    "gen_ai.input",
+    "gen_ai.output",
     "gcp.vertex.agent.llm_",
 )
+_TRACE_BINARY_MARKERS = ("iVBOR", "UklGR")
 _TRACE_LOCAL_PATH_RE = re.compile(
     r"(?i)(?:[a-z]:[\\/](?:users|home)[\\/][^\s\"']+|/(?:users|home)/[^\s\"']+)"
 )
@@ -218,8 +226,17 @@ def _perfetto_lane_and_cat(name: str) -> tuple[int, str]:
         return 2, "ocr"
     if name == "presidio.analyze":
         return 2, "presidio"
-    if name in ("vlm.verify", "audio.verify") or name == "llm_guard.batch" or name.startswith(
-        ("invoke_workflow", "invoke_agent", "generate_content", "call_llm")
+    if (
+        name
+        in (
+            "vlm.verify",
+            "vlm.frame",
+            "audio.verify",
+            "audio.chunk",
+            "audio.refine",
+            "llm_guard.batch",
+        )
+        or name.startswith(("invoke_workflow", "invoke_agent", "generate_content", "call_llm"))
     ):
         return 3, "adk_gemma"
     return 4, "other"
@@ -275,13 +292,19 @@ def _trace_session(
                 return
             try:
                 keys_to_drop = [k for k in list(attrs.keys()) if _should_scrub_trace_key(str(k))]
-                for k in keys_to_drop:
+                target = getattr(attrs, "_dict", attrs)
+                if isinstance(target, dict):
+                    for k, v in list(target.items()):
+                        if isinstance(v, str) and any(mk in v for mk in _TRACE_BINARY_MARKERS):
+                            keys_to_drop.append(k)
+                        elif isinstance(v, (bytes, bytearray)):
+                            keys_to_drop.append(k)
+                for k in set(keys_to_drop):
                     if hasattr(attrs, "_dict"):
                         attrs._dict.pop(k, None)
                     elif hasattr(attrs, "pop"):
                         attrs.pop(k, None)
                 # Also scrub local user/home paths from remaining string attributes
-                target = getattr(attrs, "_dict", attrs)
                 if isinstance(target, dict):
                     for k, v in list(target.items()):
                         if isinstance(v, str):
@@ -428,15 +451,32 @@ def _trace_session(
         provider.add_span_processor(SimpleSpanProcessor(PerfettoSpanExporter(perfetto_path)))
 
     existing_provider = otel_trace.get_tracer_provider()
-    if isinstance(existing_provider, otel_trace.ProxyTracerProvider):
+    installed_global = isinstance(existing_provider, otel_trace.ProxyTracerProvider)
+    if installed_global:
         otel_trace.set_tracer_provider(provider)
         tracer = otel_trace.get_tracer("video_pii_redactor")
     else:
         tracer = provider.get_tracer("video_pii_redactor")
 
+    adk_tracing_mod = None
+    prev_adk_tracer = None
+    try:
+        from google.adk.telemetry import tracing as adk_tracing_mod
+
+        prev_adk_tracer = getattr(adk_tracing_mod, "tracer", None)
+        adk_tracing_mod.tracer = provider.get_tracer("gcp.vertex.agent")
+    except ImportError:
+        adk_tracing_mod = None
+
     try:
         yield tracer, jsonl_path, perfetto_path
     finally:
+        if adk_tracing_mod is not None:
+            adk_tracing_mod.tracer = (
+                otel_trace.NoOpTracer()
+                if installed_global
+                else (prev_adk_tracer if prev_adk_tracer is not None else otel_trace.NoOpTracer())
+            )
         try:
             provider.force_flush()
         finally:
@@ -4044,20 +4084,202 @@ def _build_litert_audio_engine(model_path: Path, try_gpu: bool):
     raise RuntimeError(f"Failed to initialize LiteRT-LM audio engine: {last_exc}")
 
 
+class _LiteRtMultimodalAdkRunner:
+    """
+    Unified Google ADK runner (BaseLlm + LlmAgent + InMemoryRunner) wrapping an
+    in-process LiteRT-LM multimodal Engine (text, image, and/or native audio)
+    with bounded conversation reuse and parent OpenTelemetry context propagation.
+    """
+
+    def __init__(
+        self,
+        engine,
+        lm_mod,
+        response_schema: dict[str, object],
+        system_instruction: str,
+        agent_name: str,
+        model_label: str,
+        max_output_tokens: int = 128,
+        reuse_conv_turns: int = 12,
+    ) -> None:
+        from google.adk.agents import LlmAgent
+        from google.adk.models.base_llm import BaseLlm
+        from google.adk.models.llm_response import LlmResponse
+        from google.adk.runners import InMemoryRunner
+        from google.genai import types as genai_types
+
+        self._genai_types = genai_types
+        self._closed = False
+        response_format = lm_mod.ResponseFormat.json(response_schema)
+        sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+        reset_limit = max(0, int(reuse_conv_turns))
+        conv_state: dict[str, object] = {"conv": None, "uses": 0}
+        self._conv_state = conv_state
+
+        def _open_conv():
+            kwargs: dict[str, object] = {
+                "system_message": system_instruction,
+                "sampler_config": sampler,
+                "max_output_tokens": max_output_tokens,
+            }
+            if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
+                lm_mod, "LiteRtLmConstraintProviderType"
+            ):
+                kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
+                    enable=True,
+                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+                )
+            if hasattr(lm_mod, "ThinkingConfig"):
+                kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
+            return engine.create_conversation(**kwargs)
+
+        def _extract_reply_text(reply: object) -> str:
+            if isinstance(reply, str):
+                return reply
+            if isinstance(reply, dict):
+                return "".join(
+                    part.get("text", "")
+                    for part in (reply.get("content") or [])
+                    if isinstance(part, dict)
+                )
+            return str(reply)
+
+        def _invoke(llm_request) -> str:
+            lm_parts: list[object] = []
+            contents = getattr(llm_request, "contents", None) or []
+            if contents:
+                target_content = None
+                for c in reversed(contents):
+                    if getattr(c, "role", None) == "user":
+                        target_content = c
+                        break
+                if target_content is None:
+                    target_content = contents[-1]
+                for part in getattr(target_content, "parts", None) or []:
+                    inline = getattr(part, "inline_data", None)
+                    if inline is not None and getattr(inline, "data", None):
+                        mime = str(getattr(inline, "mime_type", "") or "").lower()
+                        raw_bytes = bytes(inline.data)
+                        if mime.startswith("image/") and hasattr(lm_mod.Content, "ImageBytes"):
+                            lm_parts.append(lm_mod.Content.ImageBytes(raw_bytes))
+                        elif mime.startswith("audio/") and hasattr(lm_mod.Content, "AudioBytes"):
+                            lm_parts.append(lm_mod.Content.AudioBytes(raw_bytes))
+                    text_val = getattr(part, "text", None)
+                    if text_val:
+                        lm_parts.append(lm_mod.Content.Text(text_val))
+
+            active_conv = conv_state["conv"]
+            uses = int(conv_state["uses"])
+            if active_conv is None or reset_limit == 0 or uses >= reset_limit:
+                if active_conv is not None:
+                    try:
+                        active_conv.close()
+                    except Exception:
+                        pass
+                active_conv = _open_conv()
+                conv_state["conv"] = active_conv
+                uses = 0
+            msg = lm_mod.Contents(lm_parts)
+            reply = active_conv.send_message(msg, response_format=response_format)
+            conv_state["uses"] = uses + 1
+            return _extract_reply_text(reply)
+
+        class LiteRtMultimodalLlm(BaseLlm):
+            """ADK BaseLlm adapter over LiteRT-LM for image/audio/text JSON checks."""
+
+            async def generate_content_async(self, llm_request, stream: bool = False):
+                reply_text = _invoke(llm_request)
+                yield LlmResponse(
+                    content=genai_types.Content(
+                        role="model", parts=[genai_types.Part(text=reply_text)]
+                    )
+                )
+
+        agent = LlmAgent(
+            name=agent_name,
+            model=LiteRtMultimodalLlm(model=model_label),
+            instruction=lambda _ctx: system_instruction,
+            include_contents="none",
+        )
+        self._runner = InMemoryRunner(agent=agent, app_name=f"video_pii_{agent_name}")
+        self._loop = asyncio.new_event_loop()
+
+    async def _run_async(self, parts: list[object], parent_ctx=None) -> str:
+        otel_context = None
+        token = None
+        if parent_ctx is not None:
+            try:
+                from opentelemetry import context as otel_context
+
+                token = otel_context.attach(parent_ctx)
+            except ImportError:
+                otel_context = None
+        try:
+            session = await self._runner.session_service.create_session(
+                app_name=self._runner.app_name, user_id="local"
+            )
+            reply = ""
+            try:
+                async for event in self._runner.run_async(
+                    user_id="local",
+                    session_id=session.id,
+                    new_message=self._genai_types.Content(role="user", parts=parts),
+                ):
+                    if event.is_final_response() and event.content and event.content.parts:
+                        reply = "".join(p.text or "" for p in event.content.parts)
+            finally:
+                await self._runner.session_service.delete_session(
+                    app_name=self._runner.app_name, user_id="local", session_id=session.id
+                )
+            return reply
+        finally:
+            if otel_context is not None and token is not None:
+                otel_context.detach(token)
+
+    def run_parts(self, parts: list[object]) -> str:
+        parent_ctx = None
+        try:
+            from opentelemetry import context as otel_context
+
+            parent_ctx = otel_context.get_current()
+        except ImportError:
+            pass
+        return self._loop.run_until_complete(self._run_async(parts, parent_ctx=parent_ctx))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        active_conv = self._conv_state.get("conv")
+        if active_conv is not None:
+            try:
+                active_conv.close()
+            except Exception:
+                pass
+            self._conv_state["conv"] = None
+        try:
+            self._loop.close()
+        except Exception:
+            pass
+
+
+_AUDIO_CONV_RESET_CHUNKS = 12
+
+
 def detect_audio_pii_with_gemma(
     video_path: Path,
     ffmpeg_exe: str,
     model: str = LLM_GUARD_DEFAULT_MODEL,
     try_gpu: bool = True,
     mode: AudioRedactMode = AudioRedactMode.MUTE,
-    conv_reset_chunks: int = 12,
+    conv_reset_chunks: int = _AUDIO_CONV_RESET_CHUNKS,
     tracer: Optional[object] = None,
     engine_factory=None,
 ) -> AudioRedactionReport:
     """
-    Detect spoken PII time windows locally using Google LiteRT-LM + Gemma 4 E2B
-    native audio (zero Whisper / zero cloud egress). Performs binary-search
-    sub-clip refinement on flagged chunks > 2.6s for tight surgical redaction.
+    Detect spoken PII time windows locally using Google ADK + LiteRT-LM +
+    Gemma 4 E2B native audio (zero Whisper / zero cloud egress). Performs
+    binary-search sub-clip refinement on flagged chunks > 2.6s for tight redaction.
     """
     active_tracer = tracer if tracer is not None else _NOOP_TRACER
     expanded = Path(model).expanduser()
@@ -4092,53 +4314,55 @@ def detect_audio_pii_with_gemma(
             model_path = resolve_litert_model_path(model)
             engine, runtime, lm_mod = _build_litert_audio_engine(model_path, try_gpu=try_gpu)
 
-        conv = None
-        conv_uses = 0
-        response_format = lm_mod.ResponseFormat.json(_AUDIO_PII_SCHEMA)
-        sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
-
-        def _open_conv():
-            kwargs: dict[str, object] = {
-                "system_message": _AUDIO_PII_SYSTEM,
-                "sampler_config": sampler,
-                "max_output_tokens": 128,
-            }
-            if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
-                lm_mod, "LiteRtLmConstraintProviderType"
-            ):
-                kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
-                    enable=True,
-                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
-                )
-            if hasattr(lm_mod, "ThinkingConfig"):
-                kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
-            return engine.create_conversation(**kwargs)
-
-        def _check_window(t0: float, t1: float) -> tuple[bool, list[str]]:
-            nonlocal conv, conv_uses
-            s0 = max(0, int(round(t0 * 16000)))
-            s1 = min(len(samples), int(round(t1 * 16000)))
-            if s1 <= s0:
-                return False, []
-            wav_bytes = _pcm16_to_wav_bytes(samples[s0:s1], sample_rate=16000)
-            if conv is None or conv_uses >= max(1, conv_reset_chunks):
-                if conv is not None:
-                    conv.close()
-                conv = _open_conv()
-                conv_uses = 0
-            msg = lm_mod.Contents(
-                [
-                    lm_mod.Content.AudioBytes(wav_bytes),
-                    lm_mod.Content.Text("Inspect this audio clip for spoken PII. Reply with JSON only."),
-                ]
-            )
-            reply = conv.send_message(msg, response_format=response_format)
-            conv_uses += 1
-            return _parse_vlm_reply(reply, allowed_set=_AUDIO_PII_ALLOWED_CATEGORY_SET)
-
+        adk_runner: Optional[_LiteRtMultimodalAdkRunner] = None
         raw_flagged: list[tuple[float, float, list[str]]] = []
         chunks_checked = 0
         try:
+            adk_runner = _LiteRtMultimodalAdkRunner(
+                engine=engine,
+                lm_mod=lm_mod,
+                response_schema=_AUDIO_PII_SCHEMA,
+                system_instruction=_AUDIO_PII_SYSTEM,
+                agent_name="audio_pii_guard",
+                model_label=model_label,
+                max_output_tokens=128,
+                reuse_conv_turns=conv_reset_chunks,
+            )
+            genai_types = adk_runner._genai_types
+
+            def _check_window(
+                t0: float, t1: float, span_name: str, chunk_idx: int
+            ) -> tuple[bool, list[str]]:
+                s0 = max(0, int(round(t0 * 16000)))
+                s1 = min(len(samples), int(round(t1 * 16000)))
+                if s1 <= s0:
+                    return False, []
+                wav_bytes = _pcm16_to_wav_bytes(samples[s0:s1], sample_rate=16000)
+                t_call = time.perf_counter()
+                with active_tracer.start_as_current_span(span_name) as c_span:
+                    c_span.set_attribute("chunk_idx", chunk_idx)
+                    c_span.set_attribute("t_start", round(t0, 4))
+                    c_span.set_attribute("t_end", round(t1, 4))
+                    reply_text = adk_runner.run_parts(
+                        [
+                            genai_types.Part.from_bytes(
+                                data=wav_bytes, mime_type="audio/wav"
+                            ),
+                            genai_types.Part(
+                                text="Inspect this audio clip for spoken PII. Reply with JSON only."
+                            ),
+                        ]
+                    )
+                    has_pii, cats = _parse_vlm_reply(
+                        reply_text, allowed_set=_AUDIO_PII_ALLOWED_CATEGORY_SET
+                    )
+                    c_span.set_attribute("flagged", has_pii)
+                    c_span.set_attribute("categories_count", len(cats))
+                    c_span.set_attribute(
+                        "duration_ms", round((time.perf_counter() - t_call) * 1000.0, 3)
+                    )
+                    return has_pii, cats
+
             with Progress(
                 SpinnerColumn(),
                 TextColumn("[bold cyan]Audio PII scan (Gemma 4 Audio)[/bold cyan]"),
@@ -4148,16 +4372,20 @@ def detect_audio_pii_with_gemma(
                 console=console,
             ) as progress:
                 task_id = progress.add_task("audio", total=max(len(chunks), 1))
-                for t0, t1 in chunks:
-                    has_pii, cats = _check_window(t0, t1)
+                for chunk_idx, (t0, t1) in enumerate(chunks):
+                    has_pii, cats = _check_window(t0, t1, "audio.chunk", chunk_idx)
                     chunks_checked += 1
                     if has_pii and cats:
                         if (t1 - t0) > 2.6:
                             mid = (t0 + t1) / 2.0
                             l_t0, l_t1 = t0, min(t1, mid + 0.25)
                             r_t0, r_t1 = max(t0, mid - 0.25), t1
-                            l_hit, l_cats = _check_window(l_t0, l_t1)
-                            r_hit, r_cats = _check_window(r_t0, r_t1)
+                            l_hit, l_cats = _check_window(
+                                l_t0, l_t1, "audio.refine", chunk_idx
+                            )
+                            r_hit, r_cats = _check_window(
+                                r_t0, r_t1, "audio.refine", chunk_idx
+                            )
                             chunks_checked += 2
                             if l_hit and not r_hit:
                                 raw_flagged.append((l_t0, l_t1, l_cats or cats))
@@ -4169,11 +4397,8 @@ def detect_audio_pii_with_gemma(
                             raw_flagged.append((t0, t1, cats))
                     progress.update(task_id, advance=1)
         finally:
-            if conv is not None:
-                try:
-                    conv.close()
-                except Exception:
-                    pass
+            if adk_runner is not None:
+                adk_runner.close()
             try:
                 engine.close()
             except Exception:
@@ -4719,14 +4944,17 @@ def _build_litert_vision_engine(model_path: Path, try_gpu: bool):
 def _parse_vlm_reply(
     message: object, allowed_set: frozenset[str] = _VLM_VERIFY_ALLOWED_CATEGORY_SET
 ) -> tuple[bool, list[str]]:
-    """Extract (has_pii, sanitized_categories) from a LiteRT-LM reply dict."""
-    if not isinstance(message, dict):
+    """Extract (has_pii, sanitized_categories) from a LiteRT-LM reply dict or ADK JSON string."""
+    if isinstance(message, str):
+        text = message
+    elif isinstance(message, dict):
+        text = "".join(
+            part.get("text", "")
+            for part in (message.get("content") or [])
+            if isinstance(part, dict)
+        )
+    else:
         return False, []
-    text = "".join(
-        part.get("text", "")
-        for part in (message.get("content") or [])
-        if isinstance(part, dict)
-    )
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
         return False, []
@@ -4760,9 +4988,10 @@ def verify_video_with_local_vlm(
     redact_faces: bool = False,
 ) -> VlmVerificationReport:
     """
-    Inspect selected frames of the rendered video locally using in-process
-    Gemma 4 E2B Vision on LiteRT-LM. Reuses one conversation and resets every
-    `conv_reset_frames` frames to keep ~4x speedup without KV-cache bloat.
+    Inspect selected frames of the rendered video locally using Google ADK +
+    LiteRT-LM + Gemma 4 E2B Vision. Reuses one conversation inside the ADK
+    adapter and resets every `conv_reset_frames` frames to keep ~4x speedup
+    without KV-cache bloat.
     """
     active_tracer = tracer if tracer is not None else _NOOP_TRACER
     expanded = Path(model).expanduser()
@@ -4785,8 +5014,6 @@ def verify_video_with_local_vlm(
             model_path = resolve_litert_model_path(model)
             engine, runtime, lm_mod = _build_litert_vision_engine(model_path, try_gpu=try_gpu)
 
-        conv = None
-        conv_uses = 0
         allowed_set = (
             _VLM_VERIFY_ALLOWED_CATEGORY_SET | {"face"}
             if redact_faces
@@ -4794,30 +5021,23 @@ def verify_video_with_local_vlm(
         )
         schema = _build_vlm_verify_schema(redact_faces=redact_faces)
         system_msg = _build_vlm_verify_system(redact_faces=redact_faces)
-        response_format = lm_mod.ResponseFormat.json(schema)
-        sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
-
-        def _open_conv():
-            kwargs: dict[str, object] = {
-                "system_message": system_msg,
-                "sampler_config": sampler,
-                "max_output_tokens": 128,
-            }
-            if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
-                lm_mod, "LiteRtLmConstraintProviderType"
-            ):
-                kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
-                    enable=True,
-                    provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
-                )
-            if hasattr(lm_mod, "ThinkingConfig"):
-                kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
-            return engine.create_conversation(**kwargs)
+        adk_runner: Optional[_LiteRtMultimodalAdkRunner] = None
 
         cap = cv2.VideoCapture(str(video_path))
         try:
             if not cap.isOpened():
                 raise RuntimeError(f"Failed to open video file for VLM QA: {video_path}")
+            adk_runner = _LiteRtMultimodalAdkRunner(
+                engine=engine,
+                lm_mod=lm_mod,
+                response_schema=schema,
+                system_instruction=system_msg,
+                agent_name="vlm_verifier",
+                model_label=model_label,
+                max_output_tokens=128,
+                reuse_conv_turns=conv_reset_frames,
+            )
+            genai_types = adk_runner._genai_types
             f_idx = 0
             checked = 0
             with Progress(
@@ -4836,41 +5056,46 @@ def verify_video_with_local_vlm(
                     if f_idx in selected_map:
                         ok_enc, buf = cv2.imencode(".png", frame)
                         if ok_enc:
-                            if conv is None or conv_uses >= max(1, conv_reset_frames):
-                                if conv is not None:
-                                    conv.close()
-                                conv = _open_conv()
-                                conv_uses = 0
-                            prompt_msg = lm_mod.Contents(
-                                [
-                                    lm_mod.Content.ImageBytes(buf.tobytes()),
-                                    lm_mod.Content.Text(
-                                        "Inspect this frame for any visible unredacted PII. "
-                                        "Reply with JSON only."
-                                    ),
-                                ]
-                            )
-                            reply = conv.send_message(prompt_msg, response_format=response_format)
-                            conv_uses += 1
-                            has_pii, cats = _parse_vlm_reply(reply, allowed_set=allowed_set)
-                            if has_pii and cats:
-                                flagged.append(
-                                    VlmFlaggedFrame(
-                                        frame_idx=f_idx,
-                                        timestamp_sec=round(selected_map[f_idx], 3),
-                                        categories=cats,
-                                    )
+                            ts_sec = round(selected_map[f_idx], 3)
+                            t_frame = time.perf_counter()
+                            with active_tracer.start_as_current_span("vlm.frame") as frame_span:
+                                frame_span.set_attribute("frame_idx", f_idx)
+                                frame_span.set_attribute("timestamp_sec", ts_sec)
+                                reply_text = adk_runner.run_parts(
+                                    [
+                                        genai_types.Part.from_bytes(
+                                            data=buf.tobytes(), mime_type="image/png"
+                                        ),
+                                        genai_types.Part(
+                                            text="Inspect this frame for any visible unredacted PII. "
+                                            "Reply with JSON only."
+                                        ),
+                                    ]
                                 )
+                                has_pii, cats = _parse_vlm_reply(
+                                    reply_text, allowed_set=allowed_set
+                                )
+                                frame_span.set_attribute("flagged", has_pii)
+                                frame_span.set_attribute("categories_count", len(cats))
+                                frame_span.set_attribute(
+                                    "duration_ms",
+                                    round((time.perf_counter() - t_frame) * 1000.0, 3),
+                                )
+                                if has_pii and cats:
+                                    flagged.append(
+                                        VlmFlaggedFrame(
+                                            frame_idx=f_idx,
+                                            timestamp_sec=ts_sec,
+                                            categories=cats,
+                                        )
+                                    )
                         checked += 1
                         progress.update(task_id, advance=1)
                     f_idx += 1
         finally:
             cap.release()
-            if conv is not None:
-                try:
-                    conv.close()
-                except Exception:
-                    pass
+            if adk_runner is not None:
+                adk_runner.close()
             try:
                 engine.close()
             except Exception:

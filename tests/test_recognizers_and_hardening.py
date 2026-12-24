@@ -1094,6 +1094,124 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             self.assertTrue(closed_stdout)
             self.assertTrue(terminated)
 
+    def test_vlm_and_audio_use_adk_with_conv_reuse_and_scrubbed_traces(self) -> None:
+        from types import SimpleNamespace
+
+        vlm_convs_created = 0
+        vlm_convs_closed = 0
+        audio_convs_created = 0
+        audio_convs_closed = 0
+
+        def _make_fake_factory(kind: str):
+            class FakeConv:
+                def send_message(self, msg, response_format=None):
+                    return {"content": [{"text": '{"has_pii": false, "categories": []}'}]}
+
+                def close(self):
+                    nonlocal vlm_convs_closed, audio_convs_closed
+                    if kind == "vlm":
+                        vlm_convs_closed += 1
+                    else:
+                        audio_convs_closed += 1
+
+            class FakeEngine:
+                def create_conversation(self, **kwargs):
+                    nonlocal vlm_convs_created, audio_convs_created
+                    if kind == "vlm":
+                        vlm_convs_created += 1
+                    else:
+                        audio_convs_created += 1
+                    return FakeConv()
+
+                def close(self):
+                    pass
+
+            fake_lm = SimpleNamespace(
+                ResponseFormat=SimpleNamespace(json=lambda schema: schema),
+                SamplerConfig=lambda **kwargs: kwargs,
+                ConstrainedDecodingConfig=lambda **kwargs: kwargs,
+                LiteRtLmConstraintProviderType=SimpleNamespace(LL_GUIDANCE="LL_GUIDANCE"),
+                ThinkingConfig=lambda **kwargs: kwargs,
+                Contents=lambda items: items,
+                Content=SimpleNamespace(
+                    ImageBytes=lambda b: ("img", b),
+                    AudioBytes=lambda b: ("aud", b),
+                    Text=lambda t: ("txt", t),
+                ),
+            )
+            return lambda: (FakeEngine(), "litert-lm (gpu/gpu)", fake_lm)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            # 14 frames so conv_reset_frames=12 must create exactly 2 conversations (1..12, 13..14)
+            clip = td_path / "adk_trace_demo.mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (160, 90))
+            for i in range(14):
+                vw.write(np.full((90, 160, 3), (i * 15) % 255, dtype=np.uint8))
+            vw.release()
+
+            jsonl_path = td_path / "trace.jsonl"
+            perfetto_path = td_path / "trace.perfetto.json"
+
+            fake_pcm = np.full(16000 * 2, 1200, dtype=np.int16)
+            with rvp._trace_session(
+                True, jsonl_path=jsonl_path, perfetto_path=perfetto_path
+            ) as (tracer, _, _):
+                vlm_rep = rvp.verify_video_with_local_vlm(
+                    video_path=clip,
+                    mode=rvp.VlmVerifyMode.ALL,
+                    conv_reset_frames=12,
+                    tracer=tracer,
+                    engine_factory=_make_fake_factory("vlm"),
+                )
+                with patch.object(
+                    rvp, "_extract_audio_pcm16", return_value=(fake_pcm, 2.0)
+                ):
+                    audio_rep = rvp.detect_audio_pii_with_gemma(
+                        video_path=clip,
+                        ffmpeg_exe="ffmpeg",
+                        conv_reset_chunks=12,
+                        tracer=tracer,
+                        engine_factory=_make_fake_factory("audio"),
+                    )
+
+            self.assertEqual(vlm_rep.frames_checked, 14)
+            self.assertEqual(vlm_convs_created, 2)
+            self.assertEqual(vlm_convs_closed, 2)
+            self.assertEqual(audio_rep.chunks_checked, 1)
+            self.assertEqual(audio_convs_created, 1)
+            self.assertEqual(audio_convs_closed, 1)
+
+            raw_jsonl = jsonl_path.read_text(encoding="utf-8")
+            raw_perfetto = perfetto_path.read_text(encoding="utf-8")
+            for forbidden in ("iVBOR", "UklGR", "inline_data", "audio_bytes", "image_bytes"):
+                self.assertNotIn(forbidden, raw_jsonl)
+                self.assertNotIn(forbidden, raw_perfetto)
+
+            records = [json.loads(line) for line in raw_jsonl.splitlines() if line.strip()]
+            span_names = {r["name"] for r in records}
+            for expected in ("vlm.verify", "vlm.frame", "audio.verify", "audio.chunk"):
+                self.assertIn(expected, span_names)
+            self.assertTrue(
+                any(n.startswith("invoke_agent") for n in span_names),
+                f"Expected ADK invoke_agent span in {sorted(span_names)}",
+            )
+            self.assertTrue(
+                any(n.startswith(("call_llm", "generate_content")) for n in span_names),
+                f"Expected ADK call_llm/generate_content span in {sorted(span_names)}",
+            )
+
+            perfetto_data = json.loads(raw_perfetto)
+            events = perfetto_data["traceEvents"]
+            adk_names = {e["name"] for e in events if e.get("ph") == "X" and e.get("tid") == 3}
+            for expected in ("vlm.verify", "vlm.frame", "audio.verify", "audio.chunk"):
+                self.assertIn(expected, adk_names)
+            self.assertTrue(any(n.startswith("invoke_agent") for n in adk_names))
+            self.assertTrue(
+                any(n.startswith(("call_llm", "generate_content")) for n in adk_names)
+            )
+
 
 class TestFiltergraphTimestampPrecision(unittest.TestCase):
     @staticmethod

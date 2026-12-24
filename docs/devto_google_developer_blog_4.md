@@ -22,7 +22,7 @@ This is **Part 4** of our **Privacy-First Video PII Redaction** series:
 - [Pass 1 Upgrade: PP-OCRv5, 16 PII Categories & Real Before → After Sample](#pass1-upgrade)
 - [Hardening Static-Frame Reuse & 6.1× GPU NVDEC Speedup](#tile-roi-nvdec)
 - [Zero-Guesswork Google Antigravity Agent Skill](#zero-guesswork-skill)
-- [Zero-Mock Sample-Image & Sample-Audio E2E Tests (49/49)](#zero-mock-tests)
+- [Zero-Mock Sample-Image & Sample-Audio E2E Tests (50/50)](#zero-mock-tests)
 - [Real Production Runs & Honest Trade-Offs](#production-runs)
 - [Try It Yourself](#closing-cta)
 
@@ -44,14 +44,16 @@ What you actually need for independent local QA is a **different modality and mo
 
 ## One Edge Model, Three Modalities (`gemma-4-E2B-it`) <a name="three-modalities"></a>
 
-Instead of juggling separate Whisper, BERT, and vision containers, we use **one local `2.3 GB` `gemma-4-E2B-it.litertlm` file** on **Google LiteRT-LM** to power three completely offline modalities:
+Instead of juggling separate Whisper, BERT, and vision containers, we use **one local `2.3 GB` `gemma-4-E2B-it.litertlm` file** on **Google LiteRT-LM**, orchestrated uniformly across all three modalities through a single generalized **Google ADK** multimodal adapter (`_LiteRtMultimodalAdkRunner` subclassing `BaseLlm` + `LlmAgent` + `InMemoryRunner`):
 
-1. **Text Guard (`--llm-guard`):** Orchestrated in-process via **Google ADK** (`BaseLlm` adapter) with `LL_GUIDANCE` constrained JSON and thinking disabled. Runs at **`83.0 ms / unique line`** on an NVIDIA RTX A5000 (`0` unparsed lines across `5,756` lines in our 5m 13s run) and can only *add* `LLM_PII` boxes—never un-redact.
-2. **Native Audio PII Redaction (`--redact-audio mute|bleep`, `f26396f`):** Zero Whisper, zero intermediate transcript files. RMS voice-activity detection slices speech chunks and feeds raw `Content.AudioBytes` directly into Gemma 4 E2B at **`234–242 ms` per 3s chunk (`12.4×–12.8×` real-time)**. Binary-search boundary refinement isolates spoken PII spans for surgical FFmpeg `mute` or 1 kHz `bleep` filtering. Only timestamps and category labels are written to `audio_redaction` in the audit JSON.
-3. **Local Vision QA (`--vlm-verify` / `--vlm-verify-only`, `c90a749`, `964978b`, `de89c76`):** Feeds rendered frames via `Content.ImageBytes` directly to Gemma 4 E2B. Reusing the LiteRT-LM conversation across up to 12 frames dropped latency from **`1,547 ms/frame`** (fresh conv) to **`360 ms/frame`** (**`4.3×` faster**). Commit `de89c76` locked outputs to a strict `LL_GUIDANCE` JSON `enum` (initially 5 core categories, then expanded in `46a08b8` to all **13 always-on categories** plus optional `face` when `--redact-faces` is set) so the model cannot hallucinate bogus warnings like `"logo"` or `"url"`.
+1. **Text Guard (`--llm-guard`, agent `pii_guard`):** `LL_GUIDANCE` constrained JSON with thinking disabled. Runs at **`83.0 ms / unique line`** on an NVIDIA RTX A5000 (`0` unparsed lines across `5,756` lines in our 5m 13s run) and can only *add* `LLM_PII` boxes—never un-redact.
+2. **Native Audio PII Redaction (`--redact-audio mute|bleep`, agent `audio_pii_guard`, `f26396f`):** Zero Whisper, zero intermediate transcript files. RMS voice-activity detection slices speech chunks and feeds raw `Content.AudioBytes` directly into Gemma 4 E2B via the ADK adapter at **`234–242 ms` per 3s chunk (`12.4×–12.8×` real-time)**. Binary-search boundary refinement isolates spoken PII spans for surgical FFmpeg `mute` or 1 kHz `bleep` filtering. Only timestamps and category labels are written to `audio_redaction` in the audit JSON.
+3. **Local Vision QA (`--vlm-verify` / `--vlm-verify-only`, agent `vlm_verifier`, `c90a749`, `964978b`, `de89c76`):** Feeds rendered frames via `Content.ImageBytes` through the same ADK adapter. Holding a **12-turn reusable `litert_lm.Conversation`** inside the adapter preserved the exact **`360 ms/frame`** GPU speed (vs. **`1,547 ms/frame`** fresh conv = **`4.3×` faster**), passing `17/17` keyframes in `13s` inference. Commit `de89c76` locked outputs to a strict `LL_GUIDANCE` JSON `enum` (initially 5 core categories, then expanded in `46a08b8` to all **13 always-on categories** plus optional `face` when `--redact-faces` is set) so the model cannot hallucinate bogus warnings like `"logo"` or `"url"`.
 
-[![Architecture diagram showing one local 2.3 GB gemma-4-E2B-it.litertlm model on Google LiteRT-LM serving three offline modalities: Text Guard via Google ADK at 83.0 ms per line, Native Audio via Content.AudioBytes with zero Whisper at 12.4x to 12.8x real-time, and Local Vision QA via Content.ImageBytes with LL_GUIDANCE strict enum at 360 ms per frame.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/gemma4_trimodal_architecture_part4.png?v=1)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/gemma4_trimodal_architecture_part4.png?v=1)
-<figcaption>Figure 1: One 2.3 GB local Gemma 4 E2B model on Google LiteRT-LM serving text, native audio, and vision QA with zero egress. (Click image for full resolution.)</figcaption>
+Because all three modalities share the ADK runner and propagate active OpenTelemetry context, enabling `--trace` automatically emits scrubbed **`vlm.frame`**, **`audio.chunk`**, **`audio.refine`**, and **`llm_guard.batch`** parent spans nesting Google ADK's **`invoke_workflow` → `invoke_agent` → `generate_content gemma-4-E2B-it`** spans directly onto Perfetto swimlane **`tid=3` (`03 Gemma 4 / Google ADK`)** — with `PrivacyScrubSpanProcessor` stripping `inline_data`, `image_bytes`, `audio_bytes`, `base64`, `transcript`, `iVBOR`/`UklGR` payloads, and raw `bytes` (**0 leaks** verified live across `69` spans on `tid=3`!).
+
+[![Architecture diagram showing one local 2.3 GB gemma-4-E2B-it.litertlm model on Google LiteRT-LM orchestrated by a Unified Google ADK Adapter (BaseLlm, LlmAgent, InMemoryRunner, 12-turn reusable conversation) across all three offline modalities: Text Guard (pii_guard, 83.0 ms per line), Native Audio (audio_pii_guard, zero Whisper, 12.4x to 12.8x real-time), and Local Vision QA (vlm_verifier, 360 ms per frame, 17/17 passed in 13s), with scrubbed OpenTelemetry and Perfetto tid=3 child spans.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/gemma4_trimodal_architecture_part4.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/gemma4_trimodal_architecture_part4.png?v=2)
+<figcaption>Figure 1: One 2.3 GB local Gemma 4 E2B model on Google LiteRT-LM orchestrated uniformly through Google ADK across text, native audio, and vision QA with scrubbed Perfetto <code>tid=3</code> tracing. (Click image for full resolution.)</figcaption>
 
 ***
 
@@ -157,14 +159,16 @@ We hardened `.agents/skills/video-pii-redactor/SKILL.md` across six commits (`96
 
 ***
 
-## Zero-Mock Sample-Image & Sample-Audio E2E Tests (49/49) <a name="zero-mock-tests"></a>
+## Zero-Mock Sample-Image & Sample-Audio E2E Tests (50/50) <a name="zero-mock-tests"></a>
 
-Instead of mocking OCR or audio responses, our test suite runs the **real** `RapidOCR v5-mobile`, Presidio, `cv2.QRCodeDetector`, Haar cascade, `litert-lm` + `gemma-4-E2B-it` native audio, and FFmpeg pipeline end-to-end on synthetic fixtures (`100%` fake data):
+Instead of mocking OCR or audio responses, our test suite runs the **real** `RapidOCR v5-mobile`, Presidio, `cv2.QRCodeDetector`, Haar cascade, **Google ADK** + `litert-lm` + `gemma-4-E2B-it` native audio, and FFmpeg pipeline end-to-end on synthetic fixtures (`100%` fake data):
 
 ```powershell
 .\.venv\Scripts\python.exe -W default -m unittest discover -s tests -v
-# Ran 49 tests in 18.449s — OK (0 skips, 0 repo warnings)
+# Ran 50 tests in 18.029s — OK (0 skips, 0 repo warnings)
 ```
+
+Our test suite also includes `test_vlm_and_audio_use_adk_with_conv_reuse_and_scrubbed_traces`, confirming 12-turn conversation reuse across 14 frames (`2` conversations created/closed), real nested ADK `invoke_agent` / `generate_content` spans on Perfetto `tid=3`, and zero PNG (`iVBOR`), WAV (`UklGR`), `inline_data`, `image_bytes`, or `audio_bytes` leakage in either `.jsonl` or `.perfetto.json`.
 
 Our newest test (`TestDarkModeIdeSecretsEndToEnd.test_dark_mode_ide_api_keys_and_secrets_redaction`) renders a `1600×1000` dark-mode VS Code `.env.local` + bash terminal image (`#1e1e1e` / `#252526`, Consolas) covering Google `AIza...`, AWS `AKIA...`, GitHub `ghp_` & `github_pat_`, OpenAI/Stripe `sk-proj-...`, Slack `xoxb-...`, JWT, `Bearer`, `DB_PASSWORD=...`, and `192.168.42.19`, plus 6 negative controls (`127.0.0.1`, `0.0.0.0`, `NODE_ENV=production`, `PORT=8080`, `IT114105`, `HKIIT`).
 
