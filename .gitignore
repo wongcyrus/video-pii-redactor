@@ -18,6 +18,9 @@ __pycache__/
 *_redaction_trace.perfetto.json
 debug_redactions/
 
+# Google ADK web runtime session storage
+.adk/
+
 # OS metadata
 .DS_Store
 Thumbs.db
