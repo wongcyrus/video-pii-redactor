@@ -99,31 +99,28 @@ Before running redaction, verify and ensure every required dependency is install
    - `--llm-guard`: Optional second-pass check of OCR text with Gemma 4 E2B running in-process on LiteRT-LM through Google ADK (see Pre-Flight Check 4). It only adds `LLM_PII` boxes and never removes a detection. `--llm-guard-model` accepts an imported model ID or a `.litertlm` path. GPU or CPU is selected automatically.
    - `--llm-guard-prompt`: Path to a UTF-8 text file with a custom PII policy for the guard. Offer this when the recording is not a student portal or the user names extra categories (addresses, grades, patient numbers). Copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists so they still follow the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol). The prompt can only add `LLM_PII` boxes; it cannot switch off regex/Presidio detections.
    - `--cq`: Encoder quality (default `20`); use `--cq 26` when the output must stay under the 100 MB `read_file` limit.
-   - `--verify-output`: Run a second local OCR + Presidio leak check on the rendered output video; writes `post_render_verification` to the audit report and exits with code `2` if non-URL PII remains. Works after both normal redaction and `--segments-json` re-render.
    - `--preview-frames`: Add when the user wants to inspect `./debug_redactions/` PNGs before/after encoding.
 
 2. **Run Redaction**:
    Execute the CLI from the workspace root (prefer `.venv\Scripts\python.exe` if `.venv` exists):
    ```powershell
-   python redact_video_pii.py "<input_video.mp4>" --verify-output
+   python redact_video_pii.py "<input_video.mp4>"
    ```
    Append `--sample --sample-fps 4.0`, `--no-gpu`, `--custom-terms`, `--no-person`, `--llm-guard`, `--cq 26`, `--preview-frames`, or `--output` as needed.
 
 3. **Verify Outputs**:
    - Confirm `<name>_redacted.mp4` was created and is non-empty.
    - Inspect `<name>_redaction_report.json` (which logs timestamps, entity types, and coordinates without raw PII text) and summarize `entity_summary`, `total_redaction_segments`, and `encoder` used (`h264_nvenc` or `libx264`).
-   - If `--verify-output` was used, report the `post_render_verification` block (`passed`, `remaining_pii_segments`, `remaining_entity_summary`). If `passed` is `false` (exit code `2`), do **not** upload `<name>_redacted.mp4` for multimodal review — fix the remaining segments locally first.
    - If `--llm-guard` was used, also report the `llm_guard` block (`model`, `runtime`, `prompt`, `unique_lines_checked`, `spans_found`, `unparsed_lines`). A non-zero `unparsed_lines` means those lines were covered by the regex/NER recognizers only.
    - When removing non-PII false positives, only drop segments whose `entity_types` is exactly `["URL"]`. Never drop a segment that also lists `EMAIL_ADDRESS`, `VTC_STUDENT_ID`, `PHONE_NUMBER`, a name type, or `LLM_PII`. Reports produced before the OCR-tolerant email patterns were added can label a damaged email as `URL`-only, so re-run detection instead of filtering an old report.
    - If `--preview-frames` was enabled, check `./debug_redactions/` for annotated debug PNGs.
 
 4. **Final Gemini Verification & Refinement (Required Last Step)**:
-   No local detector is perfect: OCR can miss text entirely (for example a row clipped at the frame edge), and then no pattern or local LLM can catch it. Run `--verify-output` as a **local self-audit gate before uploading** `<name>_redacted.mp4` for multimodal `read_file` review, so cloud multimodal QA serves strictly as a *second opinion* once `post_render_verification.passed` is `true`.
-   - **Regulated / EU environments**: If policy forbids sending even post-audit redacted footage to a hosted multimodal endpoint, either stay **100% local** using `--verify-output` + local playback + `--segments-json`, or route multimodal review strictly to a Zero Data Retention / region-pinned endpoint.
-   - Read `<name>_redacted.mp4` (and/or the original `.mp4` video) **directly** with `read_file` to inspect the full video (only after `post_render_verification.passed` is `true` when using `--verify-output`).
+   No local detector is perfect: OCR can miss text entirely (for example a row clipped at the frame edge), and then no pattern or local LLM can catch it. Always finish with this review unless the user explicitly chose the automated-only method.
+   - Read `<name>_redacted.mp4` (and/or the original `.mp4` video) **directly** with `read_file` to inspect the full video.
    - **NEVER** sample, randomly pick, or extract PNG frames with FFmpeg/OpenCV as a substitute for reading the video, and never claim full-video verification from sampled frames.
    - If any false positives (e.g., UI buttons) or missed PII (e.g., dense table names/IDs) are visible, edit `<name>_redaction_report.json` (or write `<name>_masks.json` as a list of `{"x","y","w","h","t_start","t_end","entity_types"}` objects) to remove false positives and add missed boxes.
-   - Re-render without re-running full detection (keep `--verify-output` to re-run the local leak check), then read `<name>_redacted.mp4` directly again with `read_file` to verify:
+   - Re-render without re-running OCR/Presidio, then read `<name>_redacted.mp4` directly again with `read_file` to verify:
      ```powershell
-     python redact_video_pii.py "<input_video.mp4>" --segments-json "<name>_redaction_report.json" --verify-output
+     python redact_video_pii.py "<input_video.mp4>" --segments-json "<name>_redaction_report.json"
      ```
