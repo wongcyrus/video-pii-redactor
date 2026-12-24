@@ -2410,6 +2410,86 @@ def _build_litert_adk_model(model_path: Path, try_gpu: bool, instruction: str):
     return LiteRtLmLlm(model=model_path.name), engine, backend_name
 
 
+def _extract_llm_request_cache_key(llm_request) -> Optional[str]:
+    """Build a privacy-safe SHA-256 cache key for an ADK LlmRequest (no raw PII stored)."""
+    contents = getattr(llm_request, "contents", None) or []
+    if not contents:
+        return None
+    h = hashlib.sha256()
+    for content in contents:
+        h.update(str(getattr(content, "role", "")).encode("utf-8"))
+        for part in getattr(content, "parts", None) or []:
+            text_val = getattr(part, "text", None)
+            if text_val:
+                h.update(b"|T:")
+                h.update(text_val.encode("utf-8", errors="ignore"))
+            inline = getattr(part, "inline_data", None)
+            if inline is not None and getattr(inline, "data", None):
+                h.update(b"|B:")
+                h.update(str(getattr(inline, "mime_type", "")).encode("utf-8"))
+                h.update(bytes(inline.data))
+    return h.hexdigest()
+
+
+def _make_adk_model_callbacks(
+    stats: dict[str, int],
+    cache_dict: Optional[dict[str, str]] = None,
+    response_model_cls=None,
+):
+    """
+    Create shared Google ADK before_model_callback / after_model_callback enforcing:
+      1. Strict offline-only model policy (blocks remote http:// / https:// model URLs).
+      2. Optional SHA-256 response cache short-circuit (zero LiteRT-LM calls on cache hit).
+      3. Privacy-safe JSON schema validation counters (never logs raw PII or binary bytes).
+    """
+    from google.adk.models.llm_response import LlmResponse
+    from google.genai import types as genai_types
+
+    def _adk_before_model_callback(callback_context, llm_request):
+        model_name = str(getattr(llm_request, "model", "") or "")
+        if model_name.lower().startswith(("http://", "https://")):
+            raise RuntimeError(
+                f"Offline-only policy violation: remote model URL rejected ({model_name})."
+            )
+        stats["model_calls"] = stats.get("model_calls", 0) + 1
+        if cache_dict is not None:
+            cache_key = _extract_llm_request_cache_key(llm_request)
+            if cache_key and cache_key in cache_dict:
+                stats["cache_short_circuits"] = stats.get("cache_short_circuits", 0) + 1
+                return LlmResponse(
+                    content=genai_types.Content(
+                        role="model",
+                        parts=[genai_types.Part(text=cache_dict[cache_key])],
+                    )
+                )
+        return None
+
+    def _adk_after_model_callback(callback_context, llm_response):
+        text = ""
+        content = getattr(llm_response, "content", None)
+        if content is not None and getattr(content, "parts", None):
+            text = "".join(getattr(p, "text", "") or "" for p in content.parts)
+        start, end = text.find("{"), text.rfind("}")
+        valid = False
+        if start >= 0 and end > start:
+            snippet = text[start : end + 1]
+            try:
+                if response_model_cls is not None:
+                    response_model_cls.model_validate_json(snippet)
+                else:
+                    json.loads(snippet)
+                valid = True
+            except ValueError:
+                valid = False
+        if valid:
+            stats["responses_validated"] = stats.get("responses_validated", 0) + 1
+        else:
+            stats["parse_failures"] = stats.get("parse_failures", 0) + 1
+        return None
+
+    return _adk_before_model_callback, _adk_after_model_callback
+
+
 class LlmPiiGuard:
     """
     Extra recall pass over OCR text using a small Gemma model that runs inside this
@@ -2454,11 +2534,23 @@ class LlmPiiGuard:
         self._genai_types = genai_types
         # Use a callable instruction so ADK does not treat {placeholders} in custom
         # --llm-guard-prompt files as session-state template variables.
+        self.callback_stats: dict[str, int] = {
+            "model_calls": 0,
+            "cache_short_circuits": 0,
+            "responses_validated": 0,
+            "parse_failures": 0,
+        }
+        before_cb, after_cb = _make_adk_model_callbacks(
+            stats=self.callback_stats,
+            response_model_cls=_GuardOutput,
+        )
         agent = LlmAgent(
             name="pii_guard",
             model=adk_model,
             instruction=lambda _ctx: instruction,
             include_contents="none",
+            before_model_callback=before_cb,
+            after_model_callback=after_cb,
         )
         self._runner = InMemoryRunner(agent=agent, app_name="video_pii_guard")
         self._loop = asyncio.new_event_loop()
@@ -4195,11 +4287,20 @@ class _LiteRtMultimodalAdkRunner:
                     )
                 )
 
+        self.callback_stats: dict[str, int] = {
+            "model_calls": 0,
+            "cache_short_circuits": 0,
+            "responses_validated": 0,
+            "parse_failures": 0,
+        }
+        before_cb, after_cb = _make_adk_model_callbacks(stats=self.callback_stats)
         agent = LlmAgent(
             name=agent_name,
             model=LiteRtMultimodalLlm(model=model_label),
             instruction=lambda _ctx: system_instruction,
             include_contents="none",
+            before_model_callback=before_cb,
+            after_model_callback=after_cb,
         )
         self._runner = InMemoryRunner(agent=agent, app_name=f"video_pii_{agent_name}")
         self._loop = asyncio.new_event_loop()
@@ -4986,24 +5087,30 @@ def verify_video_with_local_vlm(
     tracer: Optional[object] = None,
     engine_factory=None,
     redact_faces: bool = False,
+    frame_indices: Optional[list[int]] = None,
 ) -> VlmVerificationReport:
     """
     Inspect selected frames of the rendered video locally using Google ADK +
     LiteRT-LM + Gemma 4 E2B Vision. Reuses one conversation inside the ADK
     adapter and resets every `conv_reset_frames` frames to keep ~4x speedup
-    without KV-cache bloat.
+    without KV-cache bloat. Pass `frame_indices` to re-verify only specific frames.
     """
     active_tracer = tracer if tracer is not None else _NOOP_TRACER
     expanded = Path(model).expanduser()
     model_label = expanded.name if expanded.exists() else model
 
-    selected, total_frames, _ = _select_vlm_frame_indices(
-        video_path=video_path,
-        mode=mode,
-        sample_fps=sample_fps,
-        scene_threshold=scene_threshold,
-        static_refresh_frames=static_refresh_frames,
-    )
+    if frame_indices is not None:
+        total_frames, fps, _, _, _ = _read_video_header(video_path)
+        unique_indices = sorted({int(i) for i in frame_indices if 0 <= int(i) < max(total_frames, 1)})
+        selected = [(i, i / fps) for i in unique_indices]
+    else:
+        selected, total_frames, _ = _select_vlm_frame_indices(
+            video_path=video_path,
+            mode=mode,
+            sample_fps=sample_fps,
+            scene_threshold=scene_threshold,
+            static_refresh_frames=static_refresh_frames,
+        )
     selected_map = dict(selected)
     flagged: list[VlmFlaggedFrame] = []
 
@@ -5117,6 +5224,308 @@ def verify_video_with_local_vlm(
             passed=passed,
             flagged_frames=flagged,
         )
+
+
+def refine_flagged_frames_and_rerender(
+    input_video: Path,
+    output_video: Path,
+    report_path: Path,
+    flagged_frames: list[VlmFlaggedFrame],
+    *,
+    analyzer: Optional[AnalyzerEngine] = None,
+    entities: Optional[list[str]] = None,
+    ocr_lang: str = "ch+en",
+    ocr_engine: OcrEngine = OcrEngine.RAPIDOCR,
+    ocr_model: OcrModel | str = OcrModel.AUTO,
+    use_cuda: bool = False,
+    padding_px: int = 6,
+    ffmpeg_exe: Optional[str] = None,
+    encoder: str = "libx264",
+    box_color: str = "#111111",
+    quality: int = 20,
+    mute_audio: bool = False,
+    audio_mode: AudioRedactMode = AudioRedactMode.MUTE,
+    redact_qr: bool = True,
+    redact_faces: bool = False,
+    include_person: bool = True,
+) -> dict[str, object]:
+    """
+    Targeted self-healing patch: for each flagged frame (plus adjacent f-1, f+1),
+    run high-sensitivity 2.0x upscaled OCR (min_conf=15, min_score=0.25), merge
+    any newly discovered boxes into `report_path`, and re-render `output_video`.
+    """
+    if not flagged_frames:
+        return {"new_boxes": 0, "frames_inspected": 0, "rerendered": False}
+    report = AuditReport.model_validate_json(report_path.read_text(encoding="utf-8"))
+    total_frames = max(report.video.total_frames, 1)
+    fps = report.video.fps if report.video.fps > 0 else 30.0
+    width = report.video.width
+    height = report.video.height
+
+    target_indices = sorted(
+        {
+            idx
+            for ff in flagged_frames
+            for idx in (ff.frame_idx - 1, ff.frame_idx, ff.frame_idx + 1)
+            if 0 <= idx < total_frames
+        }
+    )
+    if not target_indices:
+        return {"new_boxes": 0, "frames_inspected": 0, "rerendered": False}
+
+    if analyzer is None or entities is None:
+        analyzer, entities = build_analyzer([], include_person=include_person)
+
+    cap = cv2.VideoCapture(str(input_video))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video for self-heal refinement: {input_video}")
+    new_segments: list[RedactionSegment] = []
+    resolved_model = _resolve_ocr_model(ocr_model, use_cuda=use_cuda)
+    try:
+        for f_idx in target_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                continue
+            ocr_lines = extract_ocr_lines(
+                frame_bgr=frame,
+                ocr_lang=ocr_lang,
+                min_conf=15,
+                ocr_scale=2.0,
+                ocr_engine=ocr_engine,
+                use_cuda=use_cuda,
+                ocr_model=resolved_model,
+            )
+            dets = _analyze_ocr_lines(
+                ocr_lines=ocr_lines,
+                width=width,
+                height=height,
+                analyzer=analyzer,
+                entities=entities,
+                padding_px=padding_px,
+                min_score=0.25,
+            )
+            if redact_qr:
+                dets.extend(detect_qr_codes_in_frame(frame, padding_px=padding_px))
+            if redact_faces:
+                dets.extend(detect_faces_in_frame(frame, padding_px=padding_px))
+
+            t_start = round(f_idx / fps, 6)
+            t_end = round((f_idx + 1) / fps, 6)
+            active_existing = [
+                s
+                for s in report.segments
+                if s.t_start <= (f_idx + 0.5) / fps < s.t_end
+            ]
+            for det in dets:
+                d_box = (det.x, det.y, det.w, det.h)
+                covered = any(
+                    _bbox_iou(d_box, (s.x, s.y, s.w, s.h)) >= 0.65
+                    for s in active_existing
+                )
+                if not covered:
+                    new_segments.append(
+                        RedactionSegment(
+                            x=det.x,
+                            y=det.y,
+                            w=det.w,
+                            h=det.h,
+                            t_start=t_start,
+                            t_end=t_end,
+                            entity_types=[det.entity_type],
+                        )
+                    )
+    finally:
+        cap.release()
+
+    if not new_segments:
+        return {
+            "new_boxes": 0,
+            "frames_inspected": len(target_indices),
+            "rerendered": False,
+        }
+
+    merged = merge_redaction_intervals(
+        list(report.segments) + new_segments,
+        max_time_gap_sec=0.10,
+        min_duration_sec=0.0,
+    )
+    report.segments = merged
+    report.total_redaction_segments = len(merged)
+    for seg in new_segments:
+        for ent in seg.entity_types:
+            report.entity_summary[ent] = report.entity_summary.get(ent, 0) + 1
+    report.entity_summary = dict(sorted(report.entity_summary.items()))
+    report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+
+    ff_exe = ffmpeg_exe or check_ffmpeg_available()
+    audio_segs = (
+        report.audio_redaction.flagged_segments
+        if report.audio_redaction is not None
+        else None
+    )
+    render_redacted_video(
+        ffmpeg_exe=ff_exe,
+        input_video=input_video,
+        output_video=output_video,
+        segments=merged,
+        mode=report.mode,
+        encoder=encoder,
+        box_color=box_color,
+        duration_sec=report.video.duration_sec,
+        quality=quality,
+        mute_audio=mute_audio,
+        audio_segments=audio_segs,
+        audio_mode=audio_mode,
+    )
+    return {
+        "new_boxes": len(new_segments),
+        "frames_inspected": len(target_indices),
+        "rerendered": True,
+    }
+
+
+def _lookup_parallel_supported(
+    use_gpu: bool,
+    width: int,
+    height: int,
+    llm_guard_model: str,
+) -> Optional[bool]:
+    """Return cached parallel OCR || Audio verdict for this machine, or None if uncached."""
+    cache_data = _load_benchmark_cache(_benchmark_cache_path())
+    entries = cache_data.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    pkey = _hardware_profile_key(
+        use_gpu=use_gpu,
+        width=width,
+        height=height,
+        llm_guard_model=llm_guard_model,
+        resolution_independent=False,
+    )
+    bucket = entries.get(pkey)
+    if isinstance(bucket, dict) and isinstance(bucket.get("__parallel_ocr_audio__"), dict):
+        val = bucket["__parallel_ocr_audio__"].get("parallel_supported")
+        if isinstance(val, bool):
+            return val
+    return None
+
+
+def _benchmark_parallel_ocr_audio(
+    video_path: Path,
+    sample_frames: list[np.ndarray],
+    duration_sec: float,
+    ffmpeg_exe: str,
+    use_gpu: bool,
+    has_v3: bool,
+    cuda_ok: bool,
+    llm_guard_model: str,
+    ocr_tier: str = "mobile",
+) -> dict[str, object]:
+    """
+    Measure 2 OCR frames + 2 x 3s audio chunks sequentially vs concurrently
+    (ThreadPoolExecutor(max_workers=2)) to determine whether ADK ParallelAgent
+    improves throughput on this machine.
+    """
+    model_path = resolve_litert_model_path(llm_guard_model)
+    ocr_engine = (
+        _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model=ocr_tier)
+        if has_v3
+        else _get_rapidocr(use_cuda=cuda_ok, resolved_model=ocr_tier)
+    )
+    audio_engine, audio_runtime, lm_mod = _build_litert_audio_engine(
+        model_path, try_gpu=use_gpu
+    )
+    audio_conv = None
+    try:
+        response_format = lm_mod.ResponseFormat.json(_AUDIO_PII_SCHEMA)
+        sampler = lm_mod.SamplerConfig(top_k=1, temperature=0.0)
+        kwargs: dict[str, object] = {
+            "system_message": _AUDIO_PII_SYSTEM,
+            "sampler_config": sampler,
+            "max_output_tokens": 128,
+        }
+        if hasattr(lm_mod, "ConstrainedDecodingConfig") and hasattr(
+            lm_mod, "LiteRtLmConstraintProviderType"
+        ):
+            kwargs["constrained_decoding_config"] = lm_mod.ConstrainedDecodingConfig(
+                enable=True,
+                provider=lm_mod.LiteRtLmConstraintProviderType.LL_GUIDANCE,
+            )
+        if hasattr(lm_mod, "ThinkingConfig"):
+            kwargs["thinking_config"] = lm_mod.ThinkingConfig(enable_thinking=False)
+
+        starts = [max(0.0, duration_sec * frac) for frac in (0.15, 0.50, 0.85)]
+        wavs = [
+            _extract_audio_chunk_wav_bytes(video_path, ffmpeg_exe, st, 3.0)
+            for st in starts
+        ]
+
+        def _audio_msg(wav_bytes: bytes):
+            return lm_mod.Contents(
+                [
+                    lm_mod.Content.AudioBytes(wav_bytes),
+                    lm_mod.Content.Text(
+                        "Inspect this audio clip for spoken PII. Reply with JSON only."
+                    ),
+                ]
+            )
+
+        # Warm-up both engines
+        ocr_engine(sample_frames[0])
+        audio_conv = audio_engine.create_conversation(**kwargs)
+        audio_conv.send_message(_audio_msg(wavs[0]), response_format=response_format)
+
+        def _run_ocr_pair() -> None:
+            for frm in sample_frames[1:3]:
+                ocr_engine(frm)
+
+        def _run_audio_pair() -> None:
+            for wb in wavs[1:3]:
+                audio_conv.send_message(_audio_msg(wb), response_format=response_format)
+
+        t_seq = time.perf_counter()
+        _run_ocr_pair()
+        _run_audio_pair()
+        seq_s = time.perf_counter() - t_seq
+
+        parallel_supported = False
+        par_s = seq_s
+        error_type = None
+        try:
+            t_par = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_ocr = pool.submit(_run_ocr_pair)
+                f_aud = pool.submit(_run_audio_pair)
+                f_ocr.result()
+                f_aud.result()
+            par_s = time.perf_counter() - t_par
+            speedup = seq_s / max(par_s, 1e-6)
+            parallel_supported = speedup >= 1.05
+        except Exception as exc:
+            error_type = type(exc).__name__
+            speedup = 0.0
+            parallel_supported = False
+
+        return {
+            "seq_ms": round(seq_s * 1000.0, 2),
+            "par_ms": round(par_s * 1000.0, 2),
+            "speedup": round(speedup, 3),
+            "parallel_supported": parallel_supported,
+            "audio_runtime": audio_runtime,
+            "ocr_tier": ocr_tier,
+            "error_type": error_type,
+        }
+    finally:
+        if audio_conv is not None:
+            try:
+                audio_conv.close()
+            except Exception:
+                pass
+        try:
+            audio_engine.close()
+        except Exception:
+            pass
 
 
 def _estimate_eta_str(frame_count: int, sec_per_frame: float) -> str:
@@ -5751,7 +6160,7 @@ def run_hardware_benchmark(
     picks: list[int] = []
     sample_frames: list[np.ndarray] = []
     need_frame_seek = any(
-        m in ("v5-mobile", "v5-server", "tesseract", "llm-guard", "vlm")
+        m in ("v5-mobile", "v5-server", "tesseract", "llm-guard", "vlm", "parallel")
         for m in cache_misses
     )
     if need_frame_seek:
@@ -5760,7 +6169,7 @@ def run_hardware_benchmark(
         )
 
     need_cuda_probe = use_gpu and any(
-        m in ("v5-mobile", "v5-server", "llm-guard") for m in cache_misses
+        m in ("v5-mobile", "v5-server", "llm-guard", "parallel") for m in cache_misses
     )
     cuda_ok = probe_rapidocr_cuda() if need_cuda_probe else False
 
@@ -6463,6 +6872,84 @@ def run_hardware_benchmark(
                 f"[yellow]Warning:[/yellow] could not write benchmark cache ({type(exc).__name__})."
             )
 
+    # Parallel OCR || Gemma 4 Audio probe (explicitly requested OR auto-included in
+    # default Phase 1 benchmark when both an OCR model and audio succeeded).
+    ocr_ok = any(
+        m in cached_results
+        or (isinstance(cache_entries.get(profile_keys.get(m, "")), dict) and m in cache_entries.get(profile_keys.get(m, ""), {}))
+        for m in ("v5-mobile", "v5-server")
+    )
+    audio_ok = (
+        "audio" in cached_results
+        or (
+            "audio" in profile_keys
+            and isinstance(cache_entries.get(profile_keys["audio"]), dict)
+            and "audio" in cache_entries[profile_keys["audio"]]
+        )
+    )
+    run_parallel_probe = ("parallel" in requested) or (
+        not models_arg and ocr_ok and audio_ok
+    )
+    if run_parallel_probe:
+        par_bucket = cache_entries.get(scan_profile_key)
+        cached_par = (
+            par_bucket.get("__parallel_ocr_audio__")
+            if isinstance(par_bucket, dict)
+            else None
+        )
+        par_rec: Optional[dict[str, object]] = None
+        par_from_cache = False
+        if not refresh_benchmark and isinstance(cached_par, dict):
+            par_rec = cached_par
+            par_from_cache = True
+        else:
+            try:
+                if not sample_frames:
+                    _, _, _, _, _, _, sample_frames = _instant_seek_sample_frames(video_path)
+                if not need_cuda_probe and use_gpu:
+                    cuda_ok = probe_rapidocr_cuda()
+                ff_exe = check_ffmpeg_available()
+                ocr_tier = "mobile" if ("v5-mobile" in requested or "v5-server" not in requested) else "server"
+                par_rec = _benchmark_parallel_ocr_audio(
+                    video_path=video_path,
+                    sample_frames=sample_frames,
+                    duration_sec=duration_sec,
+                    ffmpeg_exe=ff_exe,
+                    use_gpu=use_gpu,
+                    has_v3=has_v3,
+                    cuda_ok=cuda_ok,
+                    llm_guard_model=llm_guard_model,
+                    ocr_tier=ocr_tier,
+                )
+                if not isinstance(par_bucket, dict):
+                    par_bucket = {}
+                    cache_entries[scan_profile_key] = par_bucket
+                par_bucket["__parallel_ocr_audio__"] = par_rec
+                _save_benchmark_cache(cache_path, cache_data)
+            except Exception as exc:
+                console.print(
+                    f"[yellow]Parallel OCR || Audio benchmark skipped:[/yellow] "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        if par_rec is not None:
+            seq_ms = float(par_rec.get("seq_ms", 0.0))
+            par_ms = float(par_rec.get("par_ms", 0.0))
+            speedup = float(par_rec.get("speedup", 0.0))
+            supported = bool(par_rec.get("parallel_supported", False))
+            cache_tag = " (cached)" if par_from_cache else ""
+            if supported:
+                console.print(
+                    f"[bold green]Parallel Execution (ADK ParallelAgent: OCR || Gemma 4 Audio){cache_tag}:[/bold green] "
+                    f"SUPPORTED — {seq_ms:.0f} ms seq -> {par_ms:.0f} ms parallel ({speedup:.2f}x speedup)"
+                )
+            else:
+                reason = f" [{par_rec['error_type']}]" if par_rec.get("error_type") else ""
+                console.print(
+                    f"[yellow]Parallel Execution (ADK ParallelAgent: OCR || Gemma 4 Audio){cache_tag}:[/yellow] "
+                    f"NOT RECOMMENDED{reason} — {seq_ms:.0f} ms seq -> {par_ms:.0f} ms parallel "
+                    f"({speedup:.2f}x); using sequential"
+                )
+
 
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
@@ -6682,7 +7169,7 @@ def main(
     benchmark_models: Optional[str] = typer.Option(
         None,
         "--benchmark-models",
-        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,llm-guard,audio,vlm (defaults to v5-mobile,v5-server,tesseract,llm-guard,audio).",
+        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,llm-guard,audio,vlm,parallel (defaults to v5-mobile,v5-server,tesseract,llm-guard,audio + auto parallel probe).",
     ),
     refresh_benchmark: bool = typer.Option(
         False,
@@ -6719,6 +7206,23 @@ def main(
         "--audio-redact-mode",
         case_sensitive=False,
         help="Audio PII redaction style when --redact-audio is enabled: mute (silence) or bleep (1 kHz tone).",
+    ),
+    parallel_audio: bool = typer.Option(
+        True,
+        "--parallel-audio/--no-parallel-audio",
+        help="Run OCR/Guard and Native Audio PII concurrently via ADK ParallelAgent when --redact-audio is active (auto-falls back if benchmark advises sequential).",
+    ),
+    self_heal: bool = typer.Option(
+        False,
+        "--self-heal/--no-self-heal",
+        help="Opt-in ADK LoopAgent: run local VLM QA, patch flagged frames with 2.0x high-sensitivity OCR, re-render, and re-verify.",
+    ),
+    self_heal_max_iters: int = typer.Option(
+        2,
+        "--self-heal-max-iters",
+        min=1,
+        max=5,
+        help="Maximum iterations for --self-heal ADK LoopAgent (1..5).",
     ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
@@ -6952,6 +7456,34 @@ def main(
                         )
 
             preview_dir = Path("./debug_redactions")
+            audio_report: Optional[AudioRedactionReport] = None
+            run_audio_now = redact_audio and not mute_audio
+            total_stages = 3 + (1 if (vlm_verify and not self_heal) else 0) + (1 if self_heal else 0)
+            audio_try_gpu = use_gpu and (
+                encoder == "h264_nvenc" or shutil.which("nvidia-smi") is not None
+            )
+
+            # Check cached parallel OCR || Audio verdict when both branches will run
+            use_parallel_audio = False
+            if segments_json is None and run_audio_now and parallel_audio:
+                try:
+                    _, _, _, vw_h, vh_h = _read_video_header(input_video)
+                    cached_par_ok = _lookup_parallel_supported(
+                        use_gpu=use_gpu,
+                        width=vw_h,
+                        height=vh_h,
+                        llm_guard_model=llm_guard_model,
+                    )
+                except RuntimeError:
+                    cached_par_ok = None
+                if cached_par_ok is False:
+                    console.print(
+                        "[yellow]Parallel OCR || Audio disabled by cached benchmark verdict; running sequentially.[/yellow]"
+                    )
+                    use_parallel_audio = False
+                else:
+                    use_parallel_audio = True
+
             if segments_json is None:
                 try:
                     cpu_total = os.cpu_count() or 4
@@ -6969,36 +7501,107 @@ def main(
                         f"[bold]Sampling:[/bold] {'disabled (all frames)' if no_sample else f'{sample_fps} fps (scene_threshold={scene_threshold})'}"
                     )
 
-                    # 2 & 3. Stream frames, run multi-threaded OCR + Presidio PII detection
                     checkpoint_path = output_video.with_name(
                         f"{input_video.stem}_redaction_checkpoint.jsonl"
                     )
-                    raw_segments, entity_counts, metadata = process_video_frames_parallel(
-                        video_path=input_video,
-                        analyzer=analyzer,
-                        entities=target_entities,
-                        ocr_lang=ocr_lang,
-                        padding_px=padding,
-                        min_score=min_score,
-                        sample_fps=sample_fps,
-                        scene_threshold=scene_threshold,
-                        no_sample=no_sample,
-                        workers=workers,
-                        preview_frames=preview_frames,
-                        preview_dir=preview_dir,
-                        checkpoint_path=checkpoint_path,
-                        resume=resume,
-                        ocr_scale=effective_ocr_scale,
-                        ocr_engine=ocr_engine,
-                        use_cuda=rapidocr_cuda,
-                        llm_guard=guard,
-                        tracer=tracer,
-                        static_refresh_frames=static_refresh_frames,
-                        static_mode=static_mode,
-                        ocr_model=ocr_model,
-                        redact_qr=redact_qr,
-                        redact_faces=redact_faces,
-                    )
+                    if use_parallel_audio:
+                        console.print(
+                            f"[bold magenta][Stage 1/{total_stages}][/bold magenta] "
+                            "ADK ParallelAgent: [cyan]video_ocr_guard_agent[/cyan] || "
+                            "[cyan]audio_pii_agent[/cyan]"
+                        )
+                        t_stage1 = time.monotonic()
+                        from adk_redactor.agent import run_workflow_sync
+
+                        def _do_video_ocr() -> dict[str, object]:
+                            rs, ec, md = process_video_frames_parallel(
+                                video_path=input_video,
+                                analyzer=analyzer,
+                                entities=target_entities,
+                                ocr_lang=ocr_lang,
+                                padding_px=padding,
+                                min_score=min_score,
+                                sample_fps=sample_fps,
+                                scene_threshold=scene_threshold,
+                                no_sample=no_sample,
+                                workers=workers,
+                                preview_frames=preview_frames,
+                                preview_dir=preview_dir,
+                                checkpoint_path=checkpoint_path,
+                                resume=resume,
+                                ocr_scale=effective_ocr_scale,
+                                ocr_engine=ocr_engine,
+                                use_cuda=rapidocr_cuda,
+                                llm_guard=guard,
+                                tracer=tracer,
+                                static_refresh_frames=static_refresh_frames,
+                                static_mode=static_mode,
+                                ocr_model=ocr_model,
+                                redact_qr=redact_qr,
+                                redact_faces=redact_faces,
+                            )
+                            return {"raw_segments": rs, "entity_counts": ec, "metadata": md}
+
+                        def _do_audio_scan() -> dict[str, object]:
+                            ar = detect_audio_pii_with_gemma(
+                                video_path=input_video,
+                                ffmpeg_exe=ffmpeg_exe,
+                                model=llm_guard_model,
+                                try_gpu=audio_try_gpu,
+                                mode=audio_redact_mode,
+                                tracer=tracer,
+                            )
+                            return {"audio_report": ar}
+
+                        final_state = run_workflow_sync(
+                            parallel_audio=True,
+                            redact_audio=True,
+                            self_heal=False,
+                            hooks={"ocr_fn": _do_video_ocr, "audio_fn": _do_audio_scan},
+                        )
+                        raw_segments = final_state["raw_segments"]
+                        entity_counts = final_state["entity_counts"]
+                        metadata = final_state["metadata"]
+                        audio_report = final_state["audio_report"]
+                        console.print(
+                            f"  Stage 1 complete in [cyan]{time.monotonic() - t_stage1:.1f}s[/cyan]"
+                        )
+                    else:
+                        console.print(
+                            f"[bold magenta][Stage 1/{total_stages}][/bold magenta] "
+                            "ADK Agent: [cyan]video_ocr_guard_agent[/cyan] "
+                            f"({'CUDA' if rapidocr_cuda else 'CPU'}, static_mode={static_mode.value})"
+                        )
+                        t_stage1 = time.monotonic()
+                        raw_segments, entity_counts, metadata = process_video_frames_parallel(
+                            video_path=input_video,
+                            analyzer=analyzer,
+                            entities=target_entities,
+                            ocr_lang=ocr_lang,
+                            padding_px=padding,
+                            min_score=min_score,
+                            sample_fps=sample_fps,
+                            scene_threshold=scene_threshold,
+                            no_sample=no_sample,
+                            workers=workers,
+                            preview_frames=preview_frames,
+                            preview_dir=preview_dir,
+                            checkpoint_path=checkpoint_path,
+                            resume=resume,
+                            ocr_scale=effective_ocr_scale,
+                            ocr_engine=ocr_engine,
+                            use_cuda=rapidocr_cuda,
+                            llm_guard=guard,
+                            tracer=tracer,
+                            static_refresh_frames=static_refresh_frames,
+                            static_mode=static_mode,
+                            ocr_model=ocr_model,
+                            redact_qr=redact_qr,
+                            redact_faces=redact_faces,
+                        )
+                        console.print(
+                            f"  Stage 1 complete in [cyan]{time.monotonic() - t_stage1:.1f}s[/cyan]"
+                        )
                     metadata.output_file = str(output_video)
                 finally:
                     if guard is not None:
@@ -7034,11 +7637,11 @@ def main(
                     f"[green]{len(merged_segments)}[/green] continuous redaction segments."
                 )
 
-            # 4b. Optional surgical spoken PII detection (--redact-audio, skipped if --mute-audio)
-            audio_report: Optional[AudioRedactionReport] = None
-            if redact_audio and not mute_audio:
-                audio_try_gpu = use_gpu and (
-                    encoder == "h264_nvenc" or shutil.which("nvidia-smi") is not None
+            # 4b. Sequential spoken PII scan (when not already run in ParallelAgent above)
+            if run_audio_now and audio_report is None:
+                console.print(
+                    f"[bold magenta][Stage 1b/{total_stages}][/bold magenta] "
+                    "ADK Agent: [cyan]audio_pii_agent[/cyan] (Gemma 4 Native Audio)"
                 )
                 audio_report = detect_audio_pii_with_gemma(
                     video_path=input_video,
@@ -7050,7 +7653,11 @@ def main(
                 )
 
             # 5. Render video with FFmpeg
-            console.print(f"[bold]Rendering redacted video ({mode.value} mode)...[/bold]")
+            console.print(
+                f"[bold magenta][Stage 2/{total_stages}][/bold magenta] "
+                f"ADK Agent: [cyan]ffmpeg_render_agent[/cyan] ({mode.value} mode, {encoder})..."
+            )
+            t_stage2 = time.monotonic()
             with tracer.start_as_current_span("ffmpeg.render") as render_span:
                 render_span.set_attribute("encoder", encoder)
                 render_span.set_attribute("cq", quality)
@@ -7071,26 +7678,12 @@ def main(
                 )
                 output_bytes = output_video.stat().st_size if output_video.exists() else 0
                 render_span.set_attribute("output_bytes", output_bytes)
+            console.print(
+                f"  Stage 2 complete in [cyan]{time.monotonic() - t_stage2:.1f}s[/cyan]"
+            )
 
-            # 5b. Optional 100% local Gemma 4 E2B Vision QA (--vlm-verify)
+            # 6. Write initial privacy-safe JSON audit report before optional VLM / self-heal
             vlm_report: Optional[VlmVerificationReport] = None
-            if vlm_verify:
-                vlm_try_gpu = use_gpu and (
-                    encoder == "h264_nvenc" or shutil.which("nvidia-smi") is not None
-                )
-                vlm_report = verify_video_with_local_vlm(
-                    video_path=output_video,
-                    model=llm_guard_model,
-                    try_gpu=vlm_try_gpu,
-                    mode=vlm_verify_mode,
-                    sample_fps=vlm_verify_fps,
-                    scene_threshold=scene_threshold,
-                    static_refresh_frames=static_refresh_frames,
-                    tracer=tracer,
-                    redact_faces=redact_faces,
-                )
-
-            # 6. Write privacy-safe JSON audit report
             with tracer.start_as_current_span("audit_report.write") as report_span:
                 report = AuditReport(
                     generated_at_utc=datetime.now(timezone.utc).isoformat(),
@@ -7111,6 +7704,95 @@ def main(
                 report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
                 report_span.set_attribute("output_file", report_path.name)
                 report_span.set_attribute("total_redaction_segments", len(merged_segments))
+
+            # 6b. Optional ADK LoopAgent self-healing verification (--self-heal)
+            if self_heal:
+                from adk_redactor.agent import run_workflow_sync
+
+                vlm_try_gpu = use_gpu and (
+                    encoder == "h264_nvenc" or shutil.which("nvidia-smi") is not None
+                )
+                console.print(
+                    f"[bold magenta][Stage 3/{total_stages}][/bold magenta] "
+                    f"ADK LoopAgent: [cyan]self_heal_verify_loop[/cyan] (max_iters={self_heal_max_iters})"
+                )
+
+                def _heal_vlm(iteration: int, target_frames: Optional[list[int]]):
+                    rep = verify_video_with_local_vlm(
+                        video_path=output_video,
+                        model=llm_guard_model,
+                        try_gpu=vlm_try_gpu,
+                        mode=vlm_verify_mode,
+                        sample_fps=vlm_verify_fps,
+                        scene_threshold=scene_threshold,
+                        static_refresh_frames=static_refresh_frames,
+                        tracer=tracer,
+                        redact_faces=redact_faces,
+                        frame_indices=target_frames if iteration > 1 else None,
+                    )
+                    return rep
+
+                def _heal_refine(flagged_list: list[VlmFlaggedFrame]):
+                    return refine_flagged_frames_and_rerender(
+                        input_video=input_video,
+                        output_video=output_video,
+                        report_path=report_path,
+                        flagged_frames=flagged_list,
+                        analyzer=analyzer,
+                        entities=target_entities if target_entities else None,
+                        ocr_lang=ocr_lang if ocr_lang != "manual-json" else "ch+en",
+                        ocr_engine=ocr_engine,
+                        ocr_model=ocr_model,
+                        use_cuda=rapidocr_cuda,
+                        padding_px=padding,
+                        ffmpeg_exe=ffmpeg_exe,
+                        encoder=encoder,
+                        box_color=box_color,
+                        quality=quality,
+                        mute_audio=mute_audio,
+                        audio_mode=audio_redact_mode,
+                        redact_qr=redact_qr,
+                        redact_faces=redact_faces,
+                        include_person=not no_person,
+                    )
+
+                heal_state = run_workflow_sync(
+                    parallel_audio=False,
+                    redact_audio=False,
+                    self_heal=True,
+                    max_iters=self_heal_max_iters,
+                    skip_scan_and_render=True,
+                    hooks={"vlm_fn": _heal_vlm, "refine_fn": _heal_refine},
+                )
+                vlm_report = heal_state.get("vlm_report")
+                if vlm_report is not None:
+                    updated_rep = AuditReport.model_validate_json(
+                        report_path.read_text(encoding="utf-8")
+                    )
+                    updated_rep.vlm_verification = vlm_report
+                    report_path.write_text(updated_rep.model_dump_json(indent=2), encoding="utf-8")
+            elif vlm_verify:
+                vlm_try_gpu = use_gpu and (
+                    encoder == "h264_nvenc" or shutil.which("nvidia-smi") is not None
+                )
+                console.print(
+                    f"[bold magenta][Stage 3/{total_stages}][/bold magenta] "
+                    "ADK Agent: [cyan]vlm_qa_agent[/cyan] (Gemma 4 Vision)"
+                )
+                vlm_report = verify_video_with_local_vlm(
+                    video_path=output_video,
+                    model=llm_guard_model,
+                    try_gpu=vlm_try_gpu,
+                    mode=vlm_verify_mode,
+                    sample_fps=vlm_verify_fps,
+                    scene_threshold=scene_threshold,
+                    static_refresh_frames=static_refresh_frames,
+                    tracer=tracer,
+                    redact_faces=redact_faces,
+                )
+                report.vlm_verification = vlm_report
+                report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+
             if checkpoint_path is not None:
                 checkpoint_path.unlink(missing_ok=True)
 

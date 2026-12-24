@@ -1,0 +1,127 @@
+{
+  "eval_set_id": "video_pii_guard_synthetic_v1",
+  "name": "Privacy-First Video PII Guard EvalSet (100% Synthetic)",
+  "description": "Zero-real-PII evaluation cases covering English/Chinese names, HKID Mod-11, VTC ID, US SSN, credit card, API/env secrets, and negative controls.",
+  "eval_cases": [
+    {
+      "eval_id": "hk_romanized_and_zh_names",
+      "conversation": [
+        {
+          "invocation_id": "inv-names-01",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "1: Student: CHAN Tai Man\n2: 姓名: 陳大文\n3: Reviewer: Alex Rivera"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\"findings\":[{\"line\":1,\"text\":\"CHAN Tai Man\"},{\"line\":2,\"text\":\"陳大文\"},{\"line\":3,\"text\":\"Alex Rivera\"}]}"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "hkid_and_vtc_student_id",
+      "conversation": [
+        {
+          "invocation_id": "inv-ids-01",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "1: HKID: A123456(3)\n2: VTC Student ID: 240123456\n3: Email: alex.chan@example.edu.hk"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\"findings\":[{\"line\":1,\"text\":\"A123456(3)\"},{\"line\":2,\"text\":\"240123456\"},{\"line\":3,\"text\":\"alex.chan@example.edu.hk\"}]}"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "us_ssn_and_credit_card",
+      "conversation": [
+        {
+          "invocation_id": "inv-fin-01",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "1: SSN: 123-45-6789\n2: Card: 4532 0151 1283 0366"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\"findings\":[{\"line\":1,\"text\":\"123-45-6789\"},{\"line\":2,\"text\":\"4532 0151 1283 0366\"}]}"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "dark_mode_secrets_and_env_passwords",
+      "conversation": [
+        {
+          "invocation_id": "inv-sec-01",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "1: AWS_KEY=AKIAIOSFODNN7EXAMPLE\n2: DB_PASSWORD=Sup3rS3cret!Pass99\n3: Client IP: 192.168.42.19"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\"findings\":[{\"line\":1,\"text\":\"AKIAIOSFODNN7EXAMPLE\"},{\"line\":2,\"text\":\"Sup3rS3cret!Pass99\"},{\"line\":3,\"text\":\"192.168.42.19\"}]}"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "eval_id": "negative_controls_must_stay_readable",
+      "conversation": [
+        {
+          "invocation_id": "inv-neg-01",
+          "user_content": {
+            "role": "user",
+            "parts": [
+              {
+                "text": "1: HKIIT\n2: IT114105\n3: 127.0.0.1\n4: Tue 12/22/2026 2:33 PM\n5: PORT=8080"
+              }
+            ]
+          },
+          "final_response": {
+            "role": "model",
+            "parts": [
+              {
+                "text": "{\"findings\":[]}"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}
