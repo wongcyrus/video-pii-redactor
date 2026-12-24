@@ -346,6 +346,11 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
 | **Interval merging** | **327,756** raw detections → **618** continuous redaction segments |
 | **Total runtime** | **20m 16s** (`18m 30s` OCR + Presidio · `1m 35s` NVENC render) |
 
+### Dynamic VRAM Auto-Adjustment & VRAM-Aware Benchmarking
+
+- **VRAM-Aware `--benchmark` (`ocr_sweep_version = 3`):** GPU OCR worker sweeps stop cleanly at **`<= 75%` VRAM** to prevent paging cliffs, measure per-worker OCR VRAM alongside Gemma 4 VRAM, and report both **`OCR only`** and co-resident **`OCR + --llm-guard`** worker budgets (automatically applied by `--workers 0`).
+- **Dynamic Runtime GPU Session Pool (`_ManagedRapidOcrPool`):** On CUDA GPUs, auto-workers dynamically calibrate startup capacity against an **`<= 80%` VRAM ceiling** and poll live VRAM during execution—evicting excess idle and checked-out ONNX Runtime CUDA sessions if usage hits **`>= 88%`** (emitting live `vram_scale` progress events in `adk web`).
+
 ---
 
 ## Outputs & Privacy-Safe Audit Schema

@@ -311,6 +311,8 @@ class IntakeConfigAgent(BaseAgent):
                 use_gpu,
                 width,
                 height,
+                rvp.LLM_GUARD_DEFAULT_MODEL,
+                bool(cfg.get("llm_guard", False)),
             )
             if int(cfg.get("workers", 0)) == 0
             else None
@@ -327,10 +329,15 @@ class IntakeConfigAgent(BaseAgent):
         )
         cfg["effective_parallel_audio"] = effective_parallel_audio
         resolved_workers = int(cfg.get("workers", 0)) or cached_workers or 0
+        guard_suffix = ", +llm-guard" if cfg.get("llm_guard") else ""
         workers_note = (
             f"{cfg['workers']} (explicit)"
             if int(cfg.get("workers", 0)) > 0
-            else (f"{cached_workers} (cached benchmark)" if cached_workers else "auto")
+            else (
+                f"{cached_workers} (cached benchmark{guard_suffix})"
+                if cached_workers
+                else "auto"
+            )
         )
         _VIDEO_DONE_EVENTS[ctx.session.id] = asyncio.Event()
 
@@ -390,8 +397,14 @@ class VideoOcrGuardAgent(BaseAgent):
         holder: dict[str, Any] = {}
 
         def _fmt(p: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            if p.get("event") == "vram_scale":
+                return (
+                    str(p.get("message", "Dynamic VRAM scaling")),
+                    {"ocr_progress": dict(p)},
+                )
+            w_tag = f" [{p['active_workers']}w]" if p.get("active_workers") else ""
             text = (
-                f"Video OCR: {p.get('frames_done', 0)}/{p.get('total_frames', 0)} frames | "
+                f"Video OCR{w_tag}: {p.get('frames_done', 0)}/{p.get('total_frames', 0)} frames | "
                 f"{p.get('roi_frames', 0)} dirty-ROI | {p.get('static_reused', 0)} static skipped | "
                 f"{p.get('detections', 0)} detections"
             )

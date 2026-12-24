@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import gc
 import hashlib
 import io
 import json
 import os
 import platform
+import queue
 import re
 import shutil
 import subprocess
@@ -491,12 +493,25 @@ def _extract_ocr_lines_timed(
     ocr_engine: OcrEngine,
     use_cuda: bool,
     ocr_model: str = "auto",
+    ocr_pool: Optional[object] = None,
 ) -> tuple[list[tuple[str, list[OcrToken]]], int, int]:
     """Run extract_ocr_lines and return (lines, start_time_ns, end_time_ns)."""
     start_ns = time.time_ns()
-    lines = extract_ocr_lines(
-        frame_bgr, ocr_lang, min_conf, ocr_scale, ocr_engine, use_cuda, ocr_model=ocr_model
-    )
+    if ocr_pool is not None:
+        lines = extract_ocr_lines(
+            frame_bgr,
+            ocr_lang,
+            min_conf,
+            ocr_scale,
+            ocr_engine,
+            use_cuda,
+            ocr_model=ocr_model,
+            ocr_pool=ocr_pool,
+        )
+    else:
+        lines = extract_ocr_lines(
+            frame_bgr, ocr_lang, min_conf, ocr_scale, ocr_engine, use_cuda, ocr_model=ocr_model
+        )
     end_ns = time.time_ns()
     return lines, start_ns, end_ns
 
@@ -511,6 +526,13 @@ DETECTOR_VERSION = 6
 
 _LOOPBACK_IPS: frozenset[str] = frozenset({"127.0.0.1", "0.0.0.0", "::1"})
 _IPV4_RE = re.compile(r"(?<![0-9])(?:\d{1,3}\.){3}\d{1,3}(?![0-9])")
+
+# 2-Layer Dynamic GPU VRAM Auto-Adjustment & Co-Resident Budget constants
+GPU_VRAM_TARGET_RATIO = 0.80
+GPU_VRAM_PRESSURE_RATIO = 0.88
+GPU_VRAM_POLL_INTERVAL_SEC = 3.0
+GPU_VRAM_BENCHMARK_MAX_RATIO = 0.75
+DEFAULT_GEMMA_VRAM_MB = 5500.0
 
 # Legacy static-frame reuse (320x180 grayscale): a frame is "unchanged" only if the
 # global mean difference is tiny AND no text-shaped region changed.
@@ -1853,12 +1875,202 @@ def _parse_rapidocr_output(result: object) -> list[tuple[object, str, float]]:
     return []
 
 
+def _query_gpu_vram_mb() -> Optional[tuple[float, float, float]]:
+    """Query GPU 0 VRAM (used_mb, total_mb, free_mb) via nvidia-smi, or None."""
+    if shutil.which("nvidia-smi") is None:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.used,memory.total,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        lines = (proc.stdout or "").strip().splitlines()
+        if not lines:
+            return None
+        parts = [p.strip() for p in lines[0].split(",")]
+        if len(parts) < 3:
+            return None
+        return float(parts[0]), float(parts[1]), float(parts[2])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _release_ocr_engine(engine: object) -> None:
+    """Safely release RapidOCR / ONNX Runtime sessions so CUDA BFC arenas can free VRAM."""
+    if engine is None:
+        return
+    for attr in ("text_det", "text_rec", "text_cls"):
+        comp = getattr(engine, attr, None)
+        if comp is None:
+            continue
+        for sub_attr in ("session", "infer"):
+            sub = getattr(comp, sub_attr, None)
+            if sub is not None:
+                inner = getattr(sub, "session", None)
+                if inner is not None:
+                    try:
+                        setattr(sub, "session", None)
+                    except Exception:
+                        pass
+                try:
+                    setattr(comp, sub_attr, None)
+                except Exception:
+                    pass
+        try:
+            setattr(engine, attr, None)
+        except Exception:
+            pass
+    close_fn = getattr(engine, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+class _ManagedRapidOcrPool:
+    """
+    Thread-safe, evictable pool of RapidOCR engine instances supporting dynamic
+    startup growth (`grow_to`) and mid-run VRAM pressure eviction (`shrink_to`).
+    """
+
+    def __init__(
+        self,
+        use_cuda: bool,
+        resolved_model: str,
+        max_sessions: int,
+        initial_capacity: Optional[int] = None,
+        engine_factory=None,
+    ) -> None:
+        self._use_cuda = use_cuda
+        self._resolved_model = resolved_model
+        self._hard_max = max(1, int(max_sessions))
+        init_cap = self._hard_max if initial_capacity is None else int(initial_capacity)
+        self._target_capacity = max(1, min(self._hard_max, init_cap))
+        self._idle: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._created = 0
+        self._closed = False
+        self._engine_factory = engine_factory or self._default_factory
+
+    def _default_factory(self):
+        if self._use_cuda:
+            _configure_cuda_dll_paths()
+            try:
+                import onnxruntime as ort
+
+                ort.set_default_logger_severity(3)
+            except Exception:
+                pass
+        if _has_rapidocr_v3():
+            return _build_rapidocr_v3(
+                use_cuda=self._use_cuda, resolved_model=self._resolved_model
+            )
+        from rapidocr_onnxruntime import RapidOCR
+
+        return RapidOCR(
+            det_use_cuda=self._use_cuda,
+            cls_use_cuda=self._use_cuda,
+            rec_use_cuda=self._use_cuda,
+        )
+
+    def acquire(self):
+        try:
+            return self._idle.get_nowait()
+        except queue.Empty:
+            pass
+
+        should_create = False
+        with self._lock:
+            if not self._closed and self._created < self._target_capacity:
+                self._created += 1
+                should_create = True
+
+        if should_create:
+            try:
+                return self._engine_factory()
+            except Exception:
+                with self._lock:
+                    self._created = max(0, self._created - 1)
+                raise
+
+        return self._idle.get()
+
+    def release(self, inst: object) -> None:
+        evict = False
+        with self._lock:
+            if self._closed or self._created > self._target_capacity:
+                self._created = max(0, self._created - 1)
+                evict = True
+        if evict:
+            _release_ocr_engine(inst)
+            gc.collect()
+        else:
+            self._idle.put(inst)
+
+    @contextmanager
+    def checkout(self):
+        inst = self.acquire()
+        try:
+            yield inst
+        finally:
+            self.release(inst)
+
+    def grow_to(self, new_capacity: int) -> int:
+        with self._lock:
+            self._target_capacity = max(1, min(self._hard_max, int(new_capacity)))
+            return self._target_capacity
+
+    def shrink_to(self, new_capacity: int) -> int:
+        to_evict: list[object] = []
+        with self._lock:
+            self._target_capacity = max(1, min(self._target_capacity, int(new_capacity)))
+            while self._created > self._target_capacity:
+                try:
+                    inst = self._idle.get_nowait()
+                except queue.Empty:
+                    break
+                self._created = max(0, self._created - 1)
+                to_evict.append(inst)
+        if to_evict:
+            for inst in to_evict:
+                _release_ocr_engine(inst)
+            gc.collect()
+        return len(to_evict)
+
+    def close(self) -> None:
+        to_evict: list[object] = []
+        with self._lock:
+            self._closed = True
+            while True:
+                try:
+                    inst = self._idle.get_nowait()
+                except queue.Empty:
+                    break
+                self._created = max(0, self._created - 1)
+                to_evict.append(inst)
+        if to_evict:
+            for inst in to_evict:
+                _release_ocr_engine(inst)
+            gc.collect()
+
+
 def probe_rapidocr_cuda(ocr_model: OcrModel | str = OcrModel.AUTO) -> bool:
     """
     Return True if onnxruntime CUDAExecutionProvider is available and works on
     the current GPU; otherwise return False so CPU fallback is used cleanly.
     """
     _configure_cuda_dll_paths()
+    test_ocr = None
     try:
         import onnxruntime as ort
 
@@ -1891,6 +2103,11 @@ def probe_rapidocr_cuda(ocr_model: OcrModel | str = OcrModel.AUTO) -> bool:
         return True
     except Exception:
         return False
+    finally:
+        if test_ocr is not None:
+            _release_ocr_engine(test_ocr)
+            test_ocr = None
+            gc.collect()
 
 
 def _get_rapidocr(use_cuda: bool = False, resolved_model: str = "mobile"):
@@ -1929,6 +2146,7 @@ def extract_ocr_lines_rapidocr(
     ocr_scale: float = 1.0,
     use_cuda: bool = False,
     ocr_model: OcrModel | str = OcrModel.AUTO,
+    ocr_pool: Optional[_ManagedRapidOcrPool] = None,
 ) -> list[tuple[str, list[OcrToken]]]:
     """
     Run local RapidOCR (PP-OCRv5 via rapidocr v3+, or legacy PP-OCRv4 fallback) on a
@@ -1941,9 +2159,13 @@ def extract_ocr_lines_rapidocr(
     else:
         scaled_bgr = frame_bgr
 
-    resolved_model = _resolve_ocr_model(ocr_model, use_cuda=use_cuda)
-    ocr = _get_rapidocr(use_cuda=use_cuda, resolved_model=resolved_model)
-    entries = _parse_rapidocr_output(ocr(scaled_bgr))
+    if ocr_pool is not None:
+        with ocr_pool.checkout() as ocr:
+            entries = _parse_rapidocr_output(ocr(scaled_bgr))
+    else:
+        resolved_model = _resolve_ocr_model(ocr_model, use_cuda=use_cuda)
+        ocr = _get_rapidocr(use_cuda=use_cuda, resolved_model=resolved_model)
+        entries = _parse_rapidocr_output(ocr(scaled_bgr))
     if not entries:
         return []
 
@@ -2028,12 +2250,21 @@ def extract_ocr_lines(
     ocr_engine: OcrEngine = OcrEngine.RAPIDOCR,
     use_cuda: bool = False,
     ocr_model: OcrModel | str = OcrModel.AUTO,
+    ocr_pool: Optional[_ManagedRapidOcrPool] = None,
 ) -> list[tuple[str, list[OcrToken]]]:
     """
     Run local OCR (RapidOCR or Tesseract) on a BGR frame and group tokens by visual line.
     Adjacent CJK tokens are joined without spaces so Chinese names remain contiguous.
     """
     if ocr_engine == OcrEngine.RAPIDOCR:
+        if ocr_pool is not None:
+            return extract_ocr_lines_rapidocr(
+                frame_bgr,
+                ocr_scale=ocr_scale,
+                use_cuda=use_cuda,
+                ocr_model=ocr_model,
+                ocr_pool=ocr_pool,
+            )
         return extract_ocr_lines_rapidocr(
             frame_bgr, ocr_scale=ocr_scale, use_cuda=use_cuda, ocr_model=ocr_model
         )
@@ -3209,6 +3440,7 @@ def process_video_frames_parallel(
             use_gpu=use_cuda,
             width=width,
             height=height,
+            with_llm_guard=(llm_guard is not None),
         )
         if workers <= 0
         else None
@@ -3217,7 +3449,10 @@ def process_video_frames_parallel(
         auto_tune = False
         pool_max = bench_workers
         target_concurrency = bench_workers
-        console.print(f"[bold]Auto workers:[/bold] {bench_workers} (from hardware benchmark)")
+        guard_tag = ", +llm-guard VRAM budget" if llm_guard is not None else ""
+        console.print(
+            f"[bold]Auto workers:[/bold] {bench_workers} (from hardware benchmark{guard_tag})"
+        )
     else:
         auto_tune = workers <= 0
         if ocr_engine == OcrEngine.RAPIDOCR:
@@ -3228,6 +3463,36 @@ def process_video_frames_parallel(
         target_concurrency = (
             max(2, min(max_auto_cap, max_auto_cap // 2)) if auto_tune else workers
         )
+
+    resolved_ocr_model = _resolve_ocr_model(ocr_model, use_cuda=use_cuda)
+    cached_vram_mb_per_worker = (
+        _lookup_ocr_vram_mb_per_worker(
+            ocr_engine=ocr_engine,
+            ocr_model=ocr_model,
+            use_gpu=use_cuda,
+            width=width,
+            height=height,
+        )
+        if (ocr_engine == OcrEngine.RAPIDOCR and use_cuda)
+        else None
+    )
+    ocr_pool: Optional[_ManagedRapidOcrPool] = None
+    needs_vram_calibration = False
+    vram_before_first: Optional[tuple[float, float, float]] = None
+    last_vram_check_t = time.monotonic()
+    vram_cooldown_until = 0.0
+    vram_throttled = False
+    if ocr_engine == OcrEngine.RAPIDOCR and use_cuda:
+        start_cap = 1 if (workers <= 0 and target_concurrency > 1) else target_concurrency
+        ocr_pool = _ManagedRapidOcrPool(
+            use_cuda=True,
+            resolved_model=resolved_ocr_model,
+            max_sessions=pool_max,
+            initial_capacity=start_cap,
+        )
+        if workers <= 0 and target_concurrency > 1:
+            vram_before_first = _query_gpu_vram_mb()
+            needs_vram_calibration = vram_before_first is not None
 
     if pool_max > 1:
         # Prevent each Tesseract subprocess from spawning multiple OpenMP threads
@@ -3240,7 +3505,7 @@ def process_video_frames_parallel(
     last_sample_t = -1e9
     frame_idx = 0
 
-    max_in_flight = max(target_concurrency, 1)
+    max_in_flight = 1 if needs_vram_calibration else max(target_concurrency, 1)
     active_tracer = tracer if tracer is not None else _NOOP_TRACER
     in_flight: dict[
         Future[tuple[list[tuple[str, list[OcrToken]]], int, int]],
@@ -3343,7 +3608,7 @@ def process_video_frames_parallel(
             ckpt_file.flush()
 
     def _drain_completed(done_futures: Iterable[Future[tuple[list[tuple[str, list[OcrToken]]], int, int]]]) -> None:
-        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight, ocr_frames_processed, roi_ocr_frames, running_detections
+        nonlocal tune_window_done, tune_window_start, prev_tune_rate, target_concurrency, tune_dir, max_in_flight, ocr_frames_processed, roi_ocr_frames, running_detections, needs_vram_calibration, last_vram_check_t, vram_cooldown_until, vram_throttled
         for fut in done_futures:
             f_idx, ts, detect_img, preview_img, roi_box = in_flight.pop(fut)
             ocr_lines, ocr_start_ns, ocr_end_ns = fut.result()
@@ -3451,6 +3716,7 @@ def process_video_frames_parallel(
                             "roi_frames": roi_ocr_frames,
                             "static_reused": len(reused_from),
                             "detections": running_detections,
+                            "active_workers": target_concurrency,
                         }
                     )
                 except Exception:
@@ -3469,7 +3735,104 @@ def process_video_frames_parallel(
                 )
                 ckpt_file.flush()
 
-        if auto_tune:
+        # Layer 1 Dynamic VRAM Startup Calibration (after first GPU OCR frame completes)
+        if ocr_pool is not None and needs_vram_calibration and ocr_frames_processed >= 1:
+            vram_after = _query_gpu_vram_mb()
+            needs_vram_calibration = False
+            if vram_after is not None and vram_before_first is not None:
+                used_after, total_mb, _ = vram_after
+                used_before = vram_before_first[0]
+                delta = used_after - used_before
+                if delta >= 250.0:
+                    if cached_vram_mb_per_worker and cached_vram_mb_per_worker > 0:
+                        per_worker_mb = max(delta, cached_vram_mb_per_worker * 0.85)
+                    else:
+                        per_worker_mb = delta
+                elif cached_vram_mb_per_worker and cached_vram_mb_per_worker > 0:
+                    per_worker_mb = cached_vram_mb_per_worker
+                else:
+                    per_worker_mb = 3500.0 if resolved_ocr_model == "server" else 1200.0
+                remaining_mb = max(0.0, total_mb * GPU_VRAM_TARGET_RATIO - used_after)
+                calibrated_w = max(
+                    1,
+                    min(
+                        target_concurrency,
+                        1 + int(remaining_mb // max(per_worker_mb, 256.0)),
+                    ),
+                )
+                ocr_pool.grow_to(calibrated_w)
+                target_concurrency = calibrated_w
+                max_in_flight = calibrated_w
+                last_vram_check_t = time.monotonic()
+                msg = (
+                    f"Dynamic VRAM start: {calibrated_w}w "
+                    f"(used {used_after:.0f}/{total_mb:.0f} MiB, "
+                    f"~{per_worker_mb:.0f} MiB/worker, 80% ceiling)"
+                )
+                console.print(f"[cyan]{msg}[/cyan]")
+                if on_progress is not None:
+                    try:
+                        on_progress(
+                            {
+                                "stage": "video_ocr",
+                                "event": "vram_scale",
+                                "active_workers": calibrated_w,
+                                "message": msg,
+                            }
+                        )
+                    except Exception:
+                        pass
+            else:
+                ocr_pool.grow_to(target_concurrency)
+                max_in_flight = target_concurrency
+
+        # Layer 1 Mid-Run Dynamic VRAM Pressure Eviction (applies even with explicit --workers N)
+        now_vram = time.monotonic()
+        if (
+            ocr_pool is not None
+            and not needs_vram_calibration
+            and now_vram >= vram_cooldown_until
+            and (now_vram - last_vram_check_t) >= GPU_VRAM_POLL_INTERVAL_SEC
+        ):
+            last_vram_check_t = now_vram
+            vram_now = _query_gpu_vram_mb()
+            if (
+                vram_now is not None
+                and vram_now[1] > 0
+                and (vram_now[0] / vram_now[1]) >= GPU_VRAM_PRESSURE_RATIO
+                and target_concurrency > 1
+            ):
+                used_mb, total_mb, _ = vram_now
+                old_w = target_concurrency
+                new_w = max(1, old_w - max(1, old_w // 2))
+                target_concurrency = new_w
+                max_in_flight = new_w
+                evicted = ocr_pool.shrink_to(new_w)
+                vram_cooldown_until = now_vram + 15.0
+                vram_throttled = True
+                msg = (
+                    f"GPU VRAM {used_mb * 100.0 / total_mb:.0f}% "
+                    f"({used_mb:.0f}/{total_mb:.0f} MiB) — dynamically scaling "
+                    f"OCR workers {old_w}w -> {new_w}w"
+                )
+                console.print(f"[yellow]{msg}[/yellow]")
+                if on_progress is not None:
+                    try:
+                        on_progress(
+                            {
+                                "stage": "video_ocr",
+                                "event": "vram_scale",
+                                "active_workers": new_w,
+                                "evicted_sessions": evicted,
+                                "vram_used_mb": round(used_mb, 1),
+                                "vram_total_mb": round(total_mb, 1),
+                                "message": msg,
+                            }
+                        )
+                    except Exception:
+                        pass
+
+        if auto_tune and not vram_throttled:
             now_t = time.monotonic()
             dt = now_t - tune_window_start
             if dt >= 10.0 and tune_window_done >= 8:
@@ -3492,7 +3855,8 @@ def process_video_frames_parallel(
     label = "Processing all frames" if no_sample else "Scanning & OCR keyframes"
     start_wall = time.monotonic()
     last_log_t = start_wall
-    with active_tracer.start_as_current_span("frames.process") as frames_span:
+    try:
+      with active_tracer.start_as_current_span("frames.process") as frames_span:
         frames_span.set_attribute("workers", pool_max)
         frames_span.set_attribute("width", width)
         frames_span.set_attribute("height", height)
@@ -3632,16 +3996,29 @@ def process_video_frames_parallel(
                             ocr_input = frame[ry1:ry2, rx1:rx2].copy()
                         else:
                             ocr_input = frame.copy()
-                        fut = executor.submit(
-                            _extract_ocr_lines_timed,
-                            ocr_input,
-                            ocr_lang,
-                            30,
-                            ocr_scale,
-                            ocr_engine,
-                            use_cuda,
-                            _resolve_ocr_model(ocr_model, use_cuda=use_cuda),
-                        )
+                        if ocr_pool is not None:
+                            fut = executor.submit(
+                                _extract_ocr_lines_timed,
+                                ocr_input,
+                                ocr_lang,
+                                30,
+                                ocr_scale,
+                                ocr_engine,
+                                use_cuda,
+                                resolved_ocr_model,
+                                ocr_pool,
+                            )
+                        else:
+                            fut = executor.submit(
+                                _extract_ocr_lines_timed,
+                                ocr_input,
+                                ocr_lang,
+                                30,
+                                ocr_scale,
+                                ocr_engine,
+                                use_cuda,
+                                resolved_ocr_model,
+                            )
                         detect_img = ocr_input if (redact_qr or redact_faces) else None
                         preview_img = frame.copy() if preview_frames else None
                         in_flight[fut] = (
@@ -3677,6 +4054,9 @@ def process_video_frames_parallel(
         frames_span.set_attribute("static_reused", len(reused_from))
         frames_span.set_attribute("ocr_frames", ocr_frames_processed)
         frames_span.set_attribute("roi_ocr_frames", roi_ocr_frames)
+    finally:
+        if ocr_pool is not None:
+            ocr_pool.close()
 
     if ckpt_file is not None:
         ckpt_file.close()
@@ -5492,6 +5872,74 @@ def refine_flagged_frames_and_rerender(
     }
 
 
+def _compute_guard_safe_ocr_workers(
+    optimal_workers: int,
+    worker_sweep: dict[str, object],
+    vram_mb_per_worker: float,
+    vram_total_mb: float,
+    gemma_vram_mb: float,
+    baseline_mb: float = 1024.0,
+) -> tuple[int, Optional[float]]:
+    """
+    Cap GPU OCR parallel workers so OCR + co-resident Gemma 4 Text Guard stay
+    within GPU_VRAM_TARGET_RATIO (80%) of total VRAM.
+    Returns (safe_workers, effective_ms_at_safe_workers_or_None).
+    """
+    if vram_total_mb <= 0 or vram_mb_per_worker <= 0:
+        return optimal_workers, None
+    avail_for_ocr = max(
+        0.0, vram_total_mb * GPU_VRAM_TARGET_RATIO - baseline_mb - max(0.0, gemma_vram_mb)
+    )
+    safe_cap = max(1, int(avail_for_ocr // max(vram_mb_per_worker, 256.0)))
+    chosen_w = min(max(1, int(optimal_workers)), safe_cap)
+    eff_ms: Optional[float] = None
+    if isinstance(worker_sweep, dict) and worker_sweep:
+        if str(chosen_w) in worker_sweep:
+            eff_ms = float(worker_sweep[str(chosen_w)])
+        else:
+            lower = [
+                int(k)
+                for k in worker_sweep.keys()
+                if str(k).isdigit() and int(k) <= chosen_w
+            ]
+            if lower:
+                eff_ms = float(worker_sweep[str(max(lower))])
+    return chosen_w, eff_ms
+
+
+def _lookup_ocr_vram_mb_per_worker(
+    ocr_engine: OcrEngine,
+    ocr_model: OcrModel | str,
+    use_gpu: bool,
+    width: int,
+    height: int,
+    llm_guard_model: str = LLM_GUARD_DEFAULT_MODEL,
+) -> Optional[float]:
+    """Return cached GPU VRAM footprint (MiB/worker) for the OCR model, or None."""
+    if not use_gpu or width <= 0 or height <= 0 or ocr_engine == OcrEngine.TESSERACT:
+        return None
+    resolved = _resolve_ocr_model(ocr_model, use_cuda=True)
+    model_name = "v5-server" if resolved == "server" else "v5-mobile"
+    cache_data = _load_benchmark_cache(_benchmark_cache_path())
+    entries = cache_data.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    pkey = _hardware_profile_key(
+        use_gpu=True,
+        width=width,
+        height=height,
+        llm_guard_model=llm_guard_model,
+        resolution_independent=False,
+    )
+    bucket = entries.get(pkey)
+    rec = bucket.get(model_name) if isinstance(bucket, dict) else None
+    if isinstance(rec, dict):
+        val = rec.get("vram_mb_per_worker")
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+    return None
+
+
 def _lookup_optimal_ocr_workers(
     ocr_engine: OcrEngine,
     ocr_model: OcrModel | str,
@@ -5499,6 +5947,7 @@ def _lookup_optimal_ocr_workers(
     width: int,
     height: int,
     llm_guard_model: str = LLM_GUARD_DEFAULT_MODEL,
+    with_llm_guard: bool = False,
 ) -> Optional[int]:
     """Return cached optimal parallel OCR worker count for this machine, or None."""
     if width <= 0 or height <= 0:
@@ -5523,12 +5972,38 @@ def _lookup_optimal_ocr_workers(
     if not isinstance(bucket, dict):
         return None
     rec = bucket.get(model_name)
-    if not isinstance(rec, dict) or rec.get("ocr_sweep_version") != 2:
+    if not isinstance(rec, dict) or rec.get("ocr_sweep_version") not in (2, 3):
         return None
     raw_w = rec.get("optimal_workers")
-    if isinstance(raw_w, int) and raw_w >= 1:
-        return max(1, min(8, raw_w))
-    return None
+    if not (isinstance(raw_w, int) and raw_w >= 1):
+        return None
+    opt_w = max(1, min(8, raw_w))
+    if with_llm_guard and use_gpu and ocr_engine != OcrEngine.TESSERACT:
+        vram_per_w = float(rec.get("vram_mb_per_worker") or 0.0)
+        vram_total = float(rec.get("vram_total_mb") or 0.0)
+        if vram_per_w > 0 and vram_total > 0:
+            guard_key = _hardware_profile_key(
+                use_gpu=True,
+                width=width,
+                height=height,
+                llm_guard_model=llm_guard_model,
+                resolution_independent=True,
+            )
+            g_bucket = entries.get(guard_key)
+            g_rec = g_bucket.get("llm-guard") if isinstance(g_bucket, dict) else None
+            gemma_mb = (
+                float(g_rec["vram_mb"])
+                if isinstance(g_rec, dict) and isinstance(g_rec.get("vram_mb"), (int, float)) and float(g_rec["vram_mb"]) > 0
+                else DEFAULT_GEMMA_VRAM_MB
+            )
+            opt_w, _ = _compute_guard_safe_ocr_workers(
+                optimal_workers=opt_w,
+                worker_sweep=rec.get("worker_sweep") if isinstance(rec.get("worker_sweep"), dict) else {},
+                vram_mb_per_worker=vram_per_w,
+                vram_total_mb=vram_total,
+                gemma_vram_mb=gemma_mb,
+            )
+    return opt_w
 
 
 def _benchmark_ocr_worker_sweep(
@@ -5536,15 +6011,16 @@ def _benchmark_ocr_worker_sweep(
     worker_fn_factory,
     candidates: Iterable[int],
     min_improvement_ratio: float = 0.08,
+    use_gpu: bool = False,
+    max_vram_ratio: float = GPU_VRAM_BENCHMARK_MAX_RATIO,
 ) -> dict[str, object]:
     """
     Sweep ascending parallel OCR worker counts to find the throughput optimum.
     Uses a Queue-managed pool of warmed worker callables so concurrent threads
-    never share an engine instance, and stops early when improvement < 8% or
-    when a worker fails to initialize (e.g., VRAM OOM).
+    never share an engine instance, stops early when improvement < 8%, when
+    GPU VRAM hits max_vram_ratio / projected 85%, or on worker init/run error,
+    and releases all created engines in finally:.
     """
-    import queue as _queue
-
     cand_list = [int(w) for w in candidates if int(w) >= 1]
     if not cand_list:
         cand_list = [1]
@@ -5555,66 +6031,109 @@ def _benchmark_ocr_worker_sweep(
     best_w = cand_list[0]
     best_s = float("inf")
     single_s: Optional[float] = None
+    vram_before = _query_gpu_vram_mb() if use_gpu else None
+    used_0 = vram_before[0] if vram_before is not None else 0.0
+    vram_total_mb = vram_before[1] if vram_before is not None else 0.0
+    vram_per_worker_mb = 0.0
+    vram_capped = False
 
-    for w in cand_list:
-        try:
-            while len(workers) < w:
-                fn = worker_fn_factory()
-                fn(frames[0])  # warm up newly created engine
-                workers.append(fn)
-        except Exception:
-            if single_s is not None:
-                break
-            raise
-
-        pool_q: _queue.Queue = _queue.Queue()
-        for fn in workers[:w]:
-            pool_q.put(fn)
-
-        batch_n = max(4, w * 2)
-
-        def _run_one(idx: int) -> None:
-            fn = pool_q.get()
+    try:
+        for w in cand_list:
+            if use_gpu and w > 1:
+                vram_now = _query_gpu_vram_mb()
+                if vram_now is not None and vram_now[1] > 0:
+                    used_now, total_now, _ = vram_now
+                    vram_total_mb = total_now
+                    if (used_now / total_now) >= max_vram_ratio:
+                        vram_capped = True
+                        break
+                    needed = max(0, w - len(workers))
+                    if (
+                        vram_per_worker_mb > 0
+                        and needed > 0
+                        and (used_now + needed * vram_per_worker_mb) > (total_now * 0.85)
+                    ):
+                        vram_capped = True
+                        break
             try:
-                fn(frames[idx % len(frames)])
-            finally:
+                while len(workers) < w:
+                    fn = worker_fn_factory()
+                    fn(frames[0])  # warm up newly created engine
+                    workers.append(fn)
+            except Exception:
+                if single_s is not None:
+                    break
+                raise
+
+            pool_q: queue.Queue = queue.Queue()
+            for fn in workers[:w]:
                 pool_q.put(fn)
 
-        try:
-            t0 = time.perf_counter()
-            if w == 1:
-                for i in range(batch_n):
-                    _run_one(i)
+            batch_n = max(4, w * 2)
+
+            def _run_one(idx: int) -> None:
+                fn = pool_q.get()
+                try:
+                    fn(frames[idx % len(frames)])
+                finally:
+                    pool_q.put(fn)
+
+            try:
+                t0 = time.perf_counter()
+                if w == 1:
+                    for i in range(batch_n):
+                        _run_one(i)
+                else:
+                    with ThreadPoolExecutor(max_workers=w) as executor:
+                        futs = [executor.submit(_run_one, i) for i in range(batch_n)]
+                        for fut in futs:
+                            fut.result()
+                wall_s = time.perf_counter() - t0
+                eff_s = wall_s / float(batch_n)
+            except Exception:
+                if single_s is not None:
+                    break
+                raise
+
+            if use_gpu:
+                vram_after = _query_gpu_vram_mb()
+                if vram_after is not None and vram_before is not None:
+                    used_after, total_after, _ = vram_after
+                    vram_total_mb = total_after
+                    if w == 1:
+                        vram_per_worker_mb = max(0.0, used_after - used_0)
+                    else:
+                        vram_per_worker_mb = max(
+                            vram_per_worker_mb, (used_after - used_0) / float(w)
+                        )
+
+            sweep[str(w)] = round(eff_s * 1000.0, 1)
+            if single_s is None:
+                single_s = eff_s
+                best_s = eff_s
+                best_w = w
+                continue
+
+            if eff_s <= best_s * (1.0 - min_improvement_ratio):
+                best_s = eff_s
+                best_w = w
             else:
-                with ThreadPoolExecutor(max_workers=w) as executor:
-                    futs = [executor.submit(_run_one, i) for i in range(batch_n)]
-                    for fut in futs:
-                        fut.result()
-            wall_s = time.perf_counter() - t0
-            eff_s = wall_s / float(batch_n)
-        except Exception:
-            if single_s is not None:
                 break
-            raise
-
-        sweep[str(w)] = round(eff_s * 1000.0, 1)
-        if single_s is None:
-            single_s = eff_s
-            best_s = eff_s
-            best_w = w
-            continue
-
-        if eff_s <= best_s * (1.0 - min_improvement_ratio):
-            best_s = eff_s
-            best_w = w
-        else:
-            break
+    finally:
+        for fn in workers:
+            _release_ocr_engine(getattr(fn, "_ocr_engine", fn))
+        workers.clear()
+        if use_gpu:
+            gc.collect()
 
     return {
         "optimal_workers": best_w,
         "effective_s": best_s,
         "single_s": single_s if single_s is not None else best_s,
         "worker_sweep": sweep,
+        "vram_mb_per_worker": round(vram_per_worker_mb, 1),
+        "vram_total_mb": round(vram_total_mb, 1),
+        "vram_capped": vram_capped,
     }
 
 
@@ -6381,7 +6900,7 @@ def run_hardware_benchmark(
         cache_valid = (
             not refresh_benchmark
             and isinstance(rec, dict)
-            and (not is_ocr_model or rec.get("ocr_sweep_version") == 2)
+            and (not is_ocr_model or rec.get("ocr_sweep_version") == 3)
         )
         if cache_valid:
             cached_results[name] = dict(rec)
@@ -6599,10 +7118,13 @@ def run_hardware_benchmark(
                                 )
                         return res
 
+                    _call._ocr_engine = eng  # type: ignore[attr-defined]
                     return _call
 
                 cands = gpu_sweep_cands if cuda_ok else cpu_sweep_cands
-                sw = _benchmark_ocr_worker_sweep(sample_frames, _make_rapid_worker, cands)
+                sw = _benchmark_ocr_worker_sweep(
+                    sample_frames, _make_rapid_worker, cands, use_gpu=cuda_ok
+                )
                 opt_w = int(sw["optimal_workers"])
                 eff_s = float(sw["effective_s"])
                 single_s = float(sw["single_s"])
@@ -6617,7 +7139,10 @@ def run_hardware_benchmark(
                         "single_ms_per_frame": round(single_s * 1000.0, 1),
                         "optimal_workers": opt_w,
                         "worker_sweep": worker_sweep,
-                        "ocr_sweep_version": 2,
+                        "vram_mb_per_worker": float(sw.get("vram_mb_per_worker", 0.0)),
+                        "vram_total_mb": float(sw.get("vram_total_mb", 0.0)),
+                        "vram_capped": bool(sw.get("vram_capped", False)),
+                        "ocr_sweep_version": 3,
                     },
                 )
                 cache_dirty = True
@@ -6670,7 +7195,7 @@ def run_hardware_benchmark(
                         "single_ms_per_frame": round(single_s * 1000.0, 1),
                         "optimal_workers": opt_w,
                         "worker_sweep": worker_sweep,
-                        "ocr_sweep_version": 2,
+                        "ocr_sweep_version": 3,
                     },
                 )
                 cache_dirty = True
@@ -6753,12 +7278,19 @@ def run_hardware_benchmark(
                 batch_1 = batch_pool[16:32]
                 batch_2 = batch_pool[32:48]
 
+                vram_guard_before = _query_gpu_vram_mb() if use_gpu else None
                 t_init = time.monotonic()
                 guard = LlmPiiGuard(model=llm_guard_model, try_gpu=use_gpu)
                 init_s = time.monotonic() - t_init
 
                 # 1 warm-up batch + 2 timed batches (zero raw text logged)
                 guard._check_batch(batch_0)
+                vram_guard_after = _query_gpu_vram_mb() if use_gpu else None
+                gemma_vram_mb = (
+                    round(max(0.0, vram_guard_after[0] - vram_guard_before[0]), 1)
+                    if (vram_guard_before is not None and vram_guard_after is not None)
+                    else 0.0
+                )
                 guard_times: list[float] = []
                 for b in (batch_1, batch_2):
                     t_b = time.monotonic()
@@ -6774,6 +7306,7 @@ def run_hardware_benchmark(
                         "backend": guard.backend,
                         "init_s": round(init_s, 6),
                         "avg_batch_s": round(avg_batch_s, 6),
+                        "vram_mb": gemma_vram_mb,
                     },
                 )
                 cache_dirty = True
@@ -6812,6 +7345,61 @@ def run_hardware_benchmark(
                         guard.close()
                     except Exception:
                         pass
+                    gc.collect()
+
+    # Co-Resident VRAM Budget summary when GPU OCR + llm-guard were both evaluated
+    if use_gpu and "llm-guard" in requested:
+        guard_pkey = profile_keys.get("llm-guard", "")
+        guard_bucket = cache_entries.get(guard_pkey)
+        guard_entry = (
+            guard_bucket.get("llm-guard")
+            if isinstance(guard_bucket, dict)
+            else cached_results.get("llm-guard")
+        )
+        gemma_mb = (
+            float(guard_entry["vram_mb"])
+            if isinstance(guard_entry, dict)
+            and isinstance(guard_entry.get("vram_mb"), (int, float))
+            and float(guard_entry["vram_mb"]) > 0
+            else DEFAULT_GEMMA_VRAM_MB
+        )
+        budget_lines: list[str] = []
+        for ocr_name in ("v5-mobile", "v5-server"):
+            if ocr_name not in requested:
+                continue
+            o_pkey = profile_keys.get(ocr_name, "")
+            o_bucket = cache_entries.get(o_pkey)
+            o_rec = (
+                o_bucket.get(ocr_name)
+                if isinstance(o_bucket, dict)
+                else cached_results.get(ocr_name)
+            )
+            if not isinstance(o_rec, dict):
+                continue
+            v_per_w = float(o_rec.get("vram_mb_per_worker") or 0.0)
+            v_total = float(o_rec.get("vram_total_mb") or 0.0)
+            if v_per_w <= 0 or v_total <= 0:
+                continue
+            raw_opt = int(o_rec.get("optimal_workers", 1))
+            raw_ms = float(o_rec.get("effective_ms_per_frame", float(o_rec.get("avg_s", 0.0)) * 1000.0))
+            safe_w, safe_ms = _compute_guard_safe_ocr_workers(
+                optimal_workers=raw_opt,
+                worker_sweep=o_rec.get("worker_sweep") if isinstance(o_rec.get("worker_sweep"), dict) else {},
+                vram_mb_per_worker=v_per_w,
+                vram_total_mb=v_total,
+                gemma_vram_mb=gemma_mb,
+            )
+            est_total_mb = 1024.0 + gemma_mb + safe_w * v_per_w
+            est_pct = est_total_mb * 100.0 / v_total
+            ms_str = f"{safe_ms:.0f}ms" if safe_ms is not None else f"{raw_ms:.0f}ms"
+            budget_lines.append(
+                f"{o_rec.get('label', ocr_name)}: OCR-only {raw_opt}w ({raw_ms:.0f}ms) -> "
+                f"+llm-guard {safe_w}w ({ms_str}, est. {est_total_mb:.0f}/{v_total:.0f} MiB = {est_pct:.0f}%)"
+            )
+        if budget_lines:
+            console.print(
+                f"[dim]Co-Resident VRAM Budget (OCR + --llm-guard): {' | '.join(budget_lines)}[/dim]"
+            )
 
     need_audio_measure = "audio" in cache_misses
     need_vlm_measure = "vlm" in cache_misses

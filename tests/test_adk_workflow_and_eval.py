@@ -390,7 +390,9 @@ class TestAdkMultiAgentWorkflowAndEval(unittest.TestCase):
                 self.assertIn(expected_author, authors, f"Missing {expected_author} in {authors}")
 
             ocr_progress_events = [
-                txt for a, txt in events if a == "video_ocr_guard_agent" and "Video OCR:" in txt
+                txt
+                for a, txt in events
+                if a == "video_ocr_guard_agent" and txt.startswith("Video OCR") and "frames |" in txt
             ]
             self.assertGreaterEqual(len(ocr_progress_events), 4)
             render_progress_events = [

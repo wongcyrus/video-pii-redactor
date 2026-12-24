@@ -1149,6 +1149,244 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
         self.assertEqual(res_oom["optimal_workers"], 1)
         self.assertEqual(list(res_oom["worker_sweep"].keys()), ["1"])
 
+    def test_managed_ocr_pool_evicts_idle_and_checked_out_sessions_on_shrink(self) -> None:
+        released: list[int] = []
+        created_count = 0
+
+        class FakeEngine:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.text_det = object()
+
+            def close(self) -> None:
+                released.append(self.idx)
+
+        def _factory() -> FakeEngine:
+            nonlocal created_count
+            created_count += 1
+            return FakeEngine(created_count)
+
+        pool = rvp._ManagedRapidOcrPool(
+            use_cuda=False,
+            resolved_model="server",
+            max_sessions=4,
+            initial_capacity=3,
+            engine_factory=_factory,
+        )
+        e1 = pool.acquire()
+        e2 = pool.acquire()
+        e3 = pool.acquire()
+        self.assertEqual(created_count, 3)
+
+        # Return e1 so it is idle; shrink_to(1) immediately evicts idle e1, while checked-out
+        # e2 and e3 self-evict when released!
+        pool.release(e1)
+        evicted_idle = pool.shrink_to(1)
+        self.assertEqual(evicted_idle, 1)
+        self.assertEqual(released, [1])
+
+        pool.release(e2)
+        self.assertEqual(released, [1, 2])
+
+        # Last remaining engine (at target capacity 1) stays alive until pool.close()
+        pool.release(e3)
+        self.assertEqual(released, [1, 2])
+        pool.close()
+        self.assertEqual(released, [1, 2, 3])
+
+    def test_dynamic_vram_startup_sizing_and_midrun_eviction(self) -> None:
+        analyzer, entities = rvp.build_analyzer([], include_person=False)
+        events: list[dict[str, object]] = []
+        pool_calls: list[tuple[str, int]] = []
+        orig_grow = rvp._ManagedRapidOcrPool.grow_to
+        orig_shrink = rvp._ManagedRapidOcrPool.shrink_to
+
+        def _spy_grow(self, n: int) -> int:
+            pool_calls.append(("grow", n))
+            return orig_grow(self, n)
+
+        def _spy_shrink(self, n: int) -> int:
+            pool_calls.append(("shrink", n))
+            return orig_shrink(self, n)
+
+        # Total 24000 MiB (80% target = 19200 MiB; 88% pressure = 21120 MiB):
+        # 1) before first frame: 10000/24000
+        # 2) after first frame: 14000/24000 (delta = 4000 MiB/worker -> remaining 5200 -> 1+1 = 2w!)
+        # 3) mid-run poll: 22100/24000 (92% >= 88% -> shrink 2w -> 1w!)
+        vram_seq = iter([
+            (10000.0, 24000.0, 14000.0),
+            (14000.0, 24000.0, 10000.0),
+            (22100.0, 24000.0, 1900.0),
+        ])
+
+        def _fake_vram():
+            return next(vram_seq, (22100.0, 24000.0, 1900.0))
+
+        # Advance monotonic clock by +5.0s per call after startup so the 3.0s poll throttle triggers
+        clock_state = {"t": 100.0}
+
+        def _fake_mono():
+            clock_state["t"] += 5.0
+            return clock_state["t"]
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "vram_dyn.mp4"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (320, 180))
+            for i in range(4):
+                vw.write(np.full((180, 320, 3), i * 60, dtype=np.uint8))
+            vw.release()
+
+            with (
+                patch.object(rvp, "_lookup_optimal_ocr_workers", return_value=4),
+                patch.object(rvp, "_lookup_ocr_vram_mb_per_worker", return_value=None),
+                patch.object(rvp, "_query_gpu_vram_mb", side_effect=_fake_vram),
+                patch.object(rvp, "extract_ocr_lines", return_value=[]),
+                patch.object(rvp._ManagedRapidOcrPool, "grow_to", _spy_grow),
+                patch.object(rvp._ManagedRapidOcrPool, "shrink_to", _spy_shrink),
+                patch.object(rvp.time, "monotonic", side_effect=_fake_mono),
+            ):
+                rvp.process_video_frames_parallel(
+                    video_path=clip,
+                    analyzer=analyzer,
+                    entities=entities,
+                    ocr_lang="ch+en",
+                    padding_px=4,
+                    min_score=0.4,
+                    sample_fps=2.0,
+                    scene_threshold=12.0,
+                    no_sample=True,
+                    workers=0,
+                    preview_frames=False,
+                    preview_dir=pathlib.Path(td) / "prev",
+                    checkpoint_path=None,
+                    resume=False,
+                    ocr_engine=rvp.OcrEngine.RAPIDOCR,
+                    use_cuda=True,
+                    static_mode=rvp.StaticMode.OFF,
+                    on_progress=events.append,
+                )
+
+        self.assertIn(("grow", 2), pool_calls)
+        self.assertIn(("shrink", 1), pool_calls)
+        scale_events = [e for e in events if e.get("event") == "vram_scale"]
+        self.assertGreaterEqual(len(scale_events), 2)
+        self.assertEqual(scale_events[0]["active_workers"], 2)
+        self.assertEqual(scale_events[1]["active_workers"], 1)
+
+    def test_benchmark_ocr_worker_sweep_vram_cap_and_coresident_guard_budget(self) -> None:
+        import time as _time
+
+        frames = [np.zeros((90, 160, 3), dtype=np.uint8) for _ in range(3)]
+        released = 0
+        spawned = 0
+
+        class FakeOcr:
+            def __init__(self) -> None:
+                self.text_det = object()
+
+            def __call__(self, _img):
+                _time.sleep(0.005)
+                return None
+
+            def close(self) -> None:
+                nonlocal released
+                released += 1
+
+        def _factory():
+            nonlocal spawned
+            spawned += 1
+            return FakeOcr()
+
+        # Total 24000 MiB; 75% cap = 18000 MiB.
+        # Before w=1: 2000; after w=1: 5000 (3000 MiB/w); before w=2: 18500 (77% >= 75% -> cap!)
+        seq = iter([
+            (2000.0, 24000.0, 22000.0),
+            (5000.0, 24000.0, 19000.0),
+            (18500.0, 24000.0, 5500.0),
+        ])
+        with patch.object(rvp, "_query_gpu_vram_mb", side_effect=lambda: next(seq)):
+            res = rvp._benchmark_ocr_worker_sweep(
+                frames, _factory, (1, 2, 4, 6), use_gpu=True, max_vram_ratio=0.75
+            )
+
+        self.assertTrue(res["vram_capped"])
+        self.assertEqual(res["optimal_workers"], 1)
+        self.assertEqual(res["vram_mb_per_worker"], 3000.0)
+        self.assertEqual(res["vram_total_mb"], 24000.0)
+        self.assertEqual(spawned, 1)
+        self.assertEqual(released, 1)
+
+        # Co-resident budget check: 24576 MiB * 0.80 = 19660.8; minus 1024 baseline - 5500 gemma = 13136.8
+        # With 4500 MiB/worker (server) -> safe_cap = 2w (caps 4w -> 2w!)
+        safe_w, eff_ms = rvp._compute_guard_safe_ocr_workers(
+            optimal_workers=4,
+            worker_sweep={"1": 668.0, "2": 512.0, "4": 390.0},
+            vram_mb_per_worker=4500.0,
+            vram_total_mb=24576.0,
+            gemma_vram_mb=5500.0,
+        )
+        self.assertEqual(safe_w, 2)
+        self.assertEqual(eff_ms, 512.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = pathlib.Path(td) / "hw_cache.json"
+            ocr_key = rvp._hardware_profile_key(
+                use_gpu=True,
+                width=1920,
+                height=1080,
+                llm_guard_model=rvp.LLM_GUARD_DEFAULT_MODEL,
+                resolution_independent=False,
+            )
+            guard_key = rvp._hardware_profile_key(
+                use_gpu=True,
+                width=1920,
+                height=1080,
+                llm_guard_model=rvp.LLM_GUARD_DEFAULT_MODEL,
+                resolution_independent=True,
+            )
+            cache_payload = {
+                "schema_version": 1,
+                "entries": {
+                    ocr_key: {
+                        "v5-server": {
+                            "optimal_workers": 4,
+                            "worker_sweep": {"1": 668.0, "2": 512.0, "4": 390.0},
+                            "vram_mb_per_worker": 4500.0,
+                            "vram_total_mb": 24576.0,
+                            "ocr_sweep_version": 3,
+                        }
+                    },
+                    guard_key: {
+                        "llm-guard": {"vram_mb": 5500.0}
+                    },
+                },
+            }
+            cache_file.write_text(json.dumps(cache_payload), encoding="utf-8")
+            with patch.dict(os.environ, {"VIDEO_PII_BENCHMARK_CACHE": str(cache_file)}):
+                self.assertEqual(
+                    rvp._lookup_optimal_ocr_workers(
+                        rvp.OcrEngine.RAPIDOCR,
+                        rvp.OcrModel.SERVER,
+                        use_gpu=True,
+                        width=1920,
+                        height=1080,
+                        with_llm_guard=False,
+                    ),
+                    4,
+                )
+                self.assertEqual(
+                    rvp._lookup_optimal_ocr_workers(
+                        rvp.OcrEngine.RAPIDOCR,
+                        rvp.OcrModel.SERVER,
+                        use_gpu=True,
+                        width=1920,
+                        height=1080,
+                        with_llm_guard=True,
+                    ),
+                    2,
+                )
+
     def test_vlm_and_audio_use_adk_with_conv_reuse_and_scrubbed_traces(self) -> None:
         from types import SimpleNamespace
 
