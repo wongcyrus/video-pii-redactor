@@ -873,9 +873,26 @@ class TestVlmVerifyCategoryConstraints(unittest.TestCase):
         enum_vals = rvp._VLM_VERIFY_SCHEMA["properties"]["categories"]["items"]["enum"]
         self.assertEqual(
             enum_vals,
-            ["person_name", "student_id", "email_address", "phone_number", "username"],
+            [
+                "person_name",
+                "student_id",
+                "gov_id",
+                "email_address",
+                "phone_number",
+                "username",
+                "credit_card",
+                "iban",
+                "secret_key",
+                "address",
+                "date_of_birth",
+                "ip_address",
+                "qr_code",
+            ],
         )
         self.assertNotIn("organization_name", enum_vals)
+        self.assertNotIn("face", enum_vals)
+        face_enum = rvp._build_vlm_verify_schema(redact_faces=True)["properties"]["categories"]["items"]["enum"]
+        self.assertIn("face", face_enum)
 
     def test_non_pii_categories_ignored_and_mixed_categories_filtered(self) -> None:
         from types import SimpleNamespace
@@ -935,6 +952,56 @@ class TestVlmVerifyCategoryConstraints(unittest.TestCase):
             ),
             (False, []),
         )
+
+
+class TestExpandedPiiRecognizers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.analyzer, cls.entities = rvp.build_analyzer([], include_person=True)
+
+    def _hits(self, text: str, entity: str) -> list[str]:
+        res = self.analyzer.analyze(text=text, language="en", entities=[entity], score_threshold=0.4)
+        return [text[r.start : r.end] for r in res]
+
+    def test_hkid_mod11_valid_and_invalid(self) -> None:
+        self.assertEqual(self._hits("HKID: A123456(3)", "HKID"), ["A123456(3)"])
+        self.assertEqual(self._hits("A1234563", "HKID"), ["A1234563"])
+        self.assertEqual(self._hits("HKID: A123456(4)", "HKID"), [])
+        self.assertEqual(self._hits("HKID: A123456(0)", "HKID"), [])
+
+    def test_secret_keys_and_env_assignments(self) -> None:
+        google_key = "AIza" + "Sy0TestKey" + "1234567890" * 2 + "abcde"
+        gh_key = "ghp_" + "Ab12Cd34" * 5
+        jwt_tok = "eyJ" + "a" * 16 + ".eyJ" + "b" * 16 + "." + "c" * 16
+        self.assertIn(google_key, self._hits(f"KEY={google_key}", "SECRET_KEY"))
+        self.assertIn(gh_key, self._hits(f"token {gh_key}", "SECRET_KEY"))
+        self.assertIn(jwt_tok, self._hits(f"auth {jwt_tok}", "SECRET_KEY"))
+        self.assertTrue(self._hits("DB_PASSWORD=supersecretvalue", "SECRET_KEY"))
+        self.assertEqual(self._hits("Normal status line ready", "SECRET_KEY"), [])
+
+    def test_loopback_ip_filtered_in_analyze_ocr_lines(self) -> None:
+        line_loop = "Local: 127.0.0.1"
+        tok_loop = rvp.OcrToken(text=line_loop, x=10, y=10, w=200, h=22, char_start=0, char_end=len(line_loop))
+        dets_loop = rvp._analyze_ocr_lines(
+            [(line_loop, [tok_loop])], 800, 600, self.analyzer, self.entities, 2, 0.4
+        )
+        self.assertEqual([d for d in dets_loop if d.entity_type in ("IP_ADDRESS", "URL")], [])
+
+        line_real = "Client: 192.168.42.19"
+        tok_real = rvp.OcrToken(text=line_real, x=10, y=10, w=240, h=22, char_start=0, char_end=len(line_real))
+        dets_real = rvp._analyze_ocr_lines(
+            [(line_real, [tok_real])], 800, 600, self.analyzer, self.entities, 2, 0.4
+        )
+        self.assertTrue(any(d.entity_type == "IP_ADDRESS" for d in dets_real))
+
+    def test_ssn_gov_id_dob_and_address(self) -> None:
+        self.assertEqual(self._hits("SSN: 123-45-6789", "US_SSN"), ["123-45-6789"])
+        self.assertEqual(self._hits("SID: 240123456", "US_SSN"), [])
+        self.assertEqual(self._hits("SSN: 000-12-3456", "US_SSN"), [])
+        self.assertTrue(self._hits("Passport No: K1234567", "GOV_ID"))
+        self.assertTrue(self._hits("DOB: 1998-05-14", "DATE_OF_BIRTH"))
+        self.assertEqual(self._hits("Tue 12/22/2026 2:33 PM", "DATE_OF_BIRTH"), [])
+        self.assertTrue(self._hits("Address: 123 Nathan Road, Kowloon", "STREET_ADDRESS"))
 
 
 if __name__ == "__main__":

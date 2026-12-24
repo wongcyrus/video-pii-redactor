@@ -6,9 +6,10 @@ Built for educators, engineers, and developer advocates working with bilingual (
 
 - **OpenCV** frame streaming with **static-frame reuse** and crash-safe JSONL checkpoint/resume
 - **RapidOCR v3+ (`PP-OCRv5`)** (default, unified Traditional/Simplified Chinese + English ONNX) with cross-platform CPU `onnxruntime`, automatic NVIDIA CUDA GPU probing (`server` on GPU / `mobile` on CPU), legacy `rapidocr-onnxruntime` (`PP-OCRv4`) fallback—or optional **Tesseract OCR** (`eng` + `chi_tra`)
-- **Microsoft Presidio** (offline spaCy NER + built-in recognizers) extended with custom Hong Kong / VTC recognizers (`VTC_STUDENT_ID`, `HK_ROMANIZED_NAME`, `ZH_PERSON`, optional `VTC_MODULE_CODE`, and `CUSTOM_TERM`)
+- **Microsoft Presidio** (offline spaCy NER + built-in Luhn `CREDIT_CARD`, Mod-97 `IBAN_CODE`, and non-loopback `IP_ADDRESS`) extended with custom recognizers (`VTC_STUDENT_ID`, `HK_ROMANIZED_NAME`, `ZH_PERSON`, Mod-11 `HKID`, `US_SSN`, `GOV_ID`, `SECRET_KEY`, `DATE_OF_BIRTH`, `STREET_ADDRESS`, optional `VTC_MODULE_CODE`, and `CUSTOM_TERM`)
+- **OpenCV visual detectors**: `QR_CODE` redaction (ON by default via `cv2.QRCodeDetector`, disable with `--no-redact-qr`) and optional `FACE` redaction (OFF by default via Haar cascade, enable with `--redact-faces`)
 - **Optional in-process Gemma 4 guard** (`--llm-guard`): Google ADK driving a small Gemma model on **LiteRT-LM** inside the CLI process, as a second pass over OCR text
-- **FFmpeg** interval-merged solid-bar rendering (`h264_nvenc` auto-probe with `libx264` fallback) preserving original audio and resolution
+- **FFmpeg** interval-merged solid-bar rendering (`h264_nvenc` auto-probe with `libx264` fallback) preserving resolution and copying audio by default (or stripping audio via `--mute-audio` / `-an`)
 - **Google Antigravity Agent Skill** ([`.agents/skills/video-pii-redactor/SKILL.md`](.agents/skills/video-pii-redactor/SKILL.md)) for guided pre-flight checks, strict PII guardrails, **Gemini** audit JSON reasoning and multimodal `read_file` verification, and fast `--segments-json` re-rendering
 
 > **Read the engineering deep dives:**
@@ -180,6 +181,9 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--padding` | `6` | Pixel padding added to all four sides of detected bounding boxes (`0`–`50`). |
 | `--min-score` | `0.4` | Minimum Presidio confidence score (`0.0`–`1.0`). |
 | `--box-color` | `#111111` | Hex color for solid redaction bars in `box` mode. |
+| `--redact-qr` / `--no-redact-qr` | `--redact-qr` | Detect and redact QR codes using OpenCV `QRCodeDetector` (`detectMulti` with `detect` fallback; enabled by default). |
+| `--redact-faces` / `--no-redact-faces` | `--no-redact-faces` | Optional: detect and redact human faces using OpenCV Haar cascade (OFF by default). |
+| `--mute-audio` | `false` | Optional: strip the audio track (`-an`) via FFmpeg instead of copying audio to eliminate spoken PII risk. *(Selective spoken-word bleeping is not built in — it would require an offline ASR model.)* |
 | `--preview-frames` | `false` | Save annotated debug PNGs (boxes + entity type/score, no raw text) into `./debug_redactions/`. |
 | `--cq` | `20` | Encoder quality (`-cq` for NVENC, `-crf` for libx264; `0`–`51`). Higher is smaller, e.g. `26` to stay under upload limits. |
 | `--llm-guard` / `--no-llm-guard` | `--no-llm-guard` | Second-pass PII check of OCR text with a small Gemma model running **in-process** on LiteRT-LM, orchestrated by Google ADK (needs `pip install google-adk litert-lm-api litert-lm` and a one-time model download). Adds `LLM_PII` boxes; never removes detections; no model server or network. |
@@ -256,8 +260,18 @@ python redact_video_pii.py .\lecture_recording.mp4 `
 
 ### Supported Entities
 
-- **Built-in Presidio:** `PERSON` *(disabled with `--no-person`)*, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `URL`
+- **Built-in Presidio:** `PERSON` *(disabled with `--no-person`)*, `EMAIL_ADDRESS`, `PHONE_NUMBER`, `URL`, `CREDIT_CARD` *(Luhn-validated)*, `IBAN_CODE` *(Mod-97-validated)*, `IP_ADDRESS` *(filters out loopback/unspecified `127.0.0.1`, `0.0.0.0`, `::1`)*
 - **OCR-tolerant add-ons (reported as the standard types):** emails with OCR-inserted spaces/commas (`name @ domain.hk`), full-width characters (`＠`, `．`) or `@` misread as `O`/`Q`/`©`; `localhost` / IPv4 URLs with ports; scheme URLs without a TLD (`http://intranet/page`); Hong Kong phone numbers (`+852 9123 4567`, or `9123 4567` near "phone"/"tel")
+- **High-precision ID, secret, date & address recognizers:**
+  - `HKID` — Hong Kong Identity Card numbers validated with the exact **Mod-11 check digit**
+  - `US_SSN` — US Social Security Numbers (excludes `000`/`666`/`9xx`, `00`, `0000`)
+  - `GOV_ID` — Label-gated Passport, Driver's License, and National ID numbers (English & Traditional Chinese labels)
+  - `SECRET_KEY` — Developer secrets and tokens (Google API `A[Il1]za...`, AWS `AKIA`/`ASIA`, GitHub `ghp_`/`github_pat_`, `sk-` keys, Slack `xox...`, JWTs, Bearer tokens, and `.env` assignments)
+  - `DATE_OF_BIRTH` — Strictly label-gated (`DOB:`, `Date of Birth:`, `Born:`, `出生日期`) so ordinary UI timestamps like `Tue 12/22/2026 2:33 PM` are never redacted
+  - `STREET_ADDRESS` — Label-gated residential/mailing addresses or structured numbered street names
+- **OpenCV visual detectors:**
+  - `QR_CODE` — **ON by default** (`--redact-qr` / `--no-redact-qr`), detects QR codes via `cv2.QRCodeDetector`
+  - `FACE` — **OFF by default** (`--redact-faces` / `--no-redact-faces`), optional Haar cascade webcam/face redaction using local CLAHE contrast enhancement
 - **Custom HK / VTC recognizers:**
   - `VTC_STUDENT_ID` — 9-digit student IDs starting with `2` (also inside URLs/usernames such as `id_212345678`, or with `0`/`1` misread as `O`/`l`), or masked `XXddddddX`
   - `HK_ROMANIZED_NAME` — Cantonese / Mandarin Romanized names, matched case-sensitively: `CHAN Tai Man`, `CHAN TAI MAN`, `CHAN, Tai-man`, `Tai Man CHAN`, `Chan Tai Man`, plus OCR-glued forms such as `WONGSiuMing` or `LEE KaYan` (lowercase prose and `Hong Kong` are ignored)
@@ -349,8 +363,11 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
 
 ### Testing
 
-Run the recognizer and hardening unit test suite locally with:
+Run the recognizer, hardening, and zero-mock end-to-end sample-image test suite locally with:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+- `tests/test_recognizers_and_hardening.py` — Unit & regression tests for regex boundaries, explicit `global_regex_flags`, HKID Mod-11 validation, `SECRET_KEY`, loopback IP filtering, static-frame refresh, tracing scrubber, `--benchmark`, and `--vlm-verify`.
+- `tests/test_sample_image_redaction.py` — Real end-to-end test (actual `RapidOCR` `v5-mobile` + Presidio + `cv2.QRCodeDetector` + Haar cascade + FFmpeg render, zero mocks) over a synthetic `1600×1100` dashboard containing all 16 always-on PII categories, 6 negative controls, a pure-Python ISO Version-1 QR code, and the synthetic fictional portrait fixture at `tests/fixtures/sample_face.png`.

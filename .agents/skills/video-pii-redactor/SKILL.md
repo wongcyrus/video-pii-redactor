@@ -90,7 +90,7 @@ Before running redaction, verify and ensure every required dependency is install
 
 ## Procedure
 
-> **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **emails**, **phone numbers**, and **personal usernames**. **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), generic URLs, UI labels, or code/terminal output.
+> **Strict PII Scope:** Only redact actual PII — **person/student names** (English, Romanized, Chinese), **student IDs**, **government IDs** (HKID w/ Mod-11, US SSN, Passport/Driver's License/National ID), **emails**, **phone numbers**, **credit cards / IBANs**, **API keys / secrets / tokens**, **non-loopback IP addresses**, **dates of birth** (label-gated), **street addresses**, **personal usernames**, **QR codes** (ON by default), and optional **faces** / **audio muting**. **Never** redact non-PII such as course/module codes (e.g., `IT114105`, `ITE3101`), class codes, institution names (`HKIIT`, `VTC`), UI dates/timestamps (e.g., `Tue 12/22/2026 2:33 PM`), loopback `127.0.0.1`, generic URLs, UI labels, or normal code/terminal output.
 
 Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run data, never decode the whole video during `--benchmark`, and never ask for VLM verification sampling before `<name>_redacted.mp4` exists.
 
@@ -125,6 +125,9 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
      - `--custom-terms`: Comma-separated PII blocklist or path to a `.txt` file (names/usernames only — never module or institution names).
      - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
+     - `--redact-faces`: Optional — detect and redact human faces using OpenCV Haar cascade (OFF by default).
+     - `--no-redact-qr`: Disable OpenCV QR code redaction (QR redaction is **ON by default**).
+     - `--mute-audio`: Optional — strip the audio track (`-an`) instead of copying audio to eliminate spoken PII risk (selective word-level bleeping is not built in).
      - `--preview-frames`: Save annotated debug PNGs to `./debug_redactions/`.
 
    *(Exception: only if the user explicitly chose **"Skip benchmark"** in Step 1 may Step 3 list all installed OCR models and `--llm-guard` without local benchmark numbers.)*
