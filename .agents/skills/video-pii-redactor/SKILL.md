@@ -103,6 +103,13 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
 > - **Step 3 (Final settings):** Show the computed ETA on every OCR model, sampling/static mode (`Tile mode (exact)` once `--scan-static` has run, or exact `1.0 FPS` / `2.0 FPS` / `All frames` bounds if skipped), `--llm-guard`, and `--redact-audio`.
 > - **Step 5 & Step 6 (Phase 2):** Show the benchmark- or sampling-derived ETA for the VLM benchmark, optional `--scan-static`, and every VLM sampling mode (marking `keyframes` / `non-static` exact once `--scan-static` runs, or showing exact `0.5 / 1.0 / 2.0 FPS` / `All frames` bounds if skipped).
 
+> **Continuous Progression Rule (NEVER Stop Between Steps):** Never end a turn with a text-only summary whenever another step or `ask_question` follows in the active workflow. Always chain every transition **in the exact same turn**:
+> - Step 2 (`--benchmark`) finishes -> present benchmark summary AND **immediately call `ask_question` for Step 2b** (`--scan-static`).
+> - Step 2b (`--scan-static` or skip) finishes -> **immediately call `ask_question` for Step 3** (final settings).
+> - Step 4 finishes -> summarize Phase 1 outputs, run Step 5a (`--benchmark --benchmark-models "vlm"`), AND **immediately call `ask_question` for Step 5b** (verifier picker).
+> - Step 5b returns `Local Gemma 4 Vision` or `Both` -> **immediately call `ask_question` for Step 6** (`--scan-static` for VLM / sampling mode) — NEVER end the turn with text only!
+> - Only end a turn without `ask_question` when: (a) a background run was just started and you are handing the live `adk web` link while waiting for completion, (b) the user chose `Done (Automated Only)` in Step 5b, or (c) final verification and any requested refinement in Step 6/Step 7 has completed.
+
 ### Phase 1 — OCR & Guard Benchmark & Redaction (on `<input_video.mp4>`)
 
 1. **Ask User to Pick Phase 1 Candidate Models to Benchmark** (skip to Step 3 if the user already specified exact flags):
@@ -121,7 +128,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    python redact_video_pii.py "<input_video.mp4>" --benchmark --benchmark-models "<selected>"
    ```
    *(Valid tokens: `v5-mobile`, `v5-server`, `tesseract`, `llm-guard`, `audio`, `vlm`, `parallel`. Omitting `--benchmark-models` defaults to **all 5 Phase 1 models**: `"v5-mobile,v5-server,tesseract,llm-guard,audio"`, gracefully skipping any optional model not installed — and automatically runs the **`parallel`** OCR || Audio concurrency probe when both OCR and `audio` succeed. Pass `--refresh-benchmark` to bypass the local cache.)*
-   Present the **exact** multi-worker effective `ms/frame` (**`Eff. ms/frame`**), **`Opt. Workers`** (`--workers N`, auto-swept across `1, 2, 4, ...` capped at **`<= 75%` VRAM** to avoid paging cliffs and auto-applied by `--workers 0`), **per-worker OCR VRAM + Gemma 4 VRAM**, both **`OCR only`** and co-resident **`OCR + --llm-guard`** worker budgets (`ocr_sweep_version = 3`), and exact `1.0 FPS`, `2.0 FPS`, and `All frames` OCR ETAs (zero `~15%` guessing), plus the **Local Gemma 4 Text Guard** table (`init time`, `ms/batch`, `ms/unique line`, `50 / 150 / 500 / 1,000` unique-line ETAs), the **Local Gemma 4 Audio PII** table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, `100% continuous speech` ETAs), the **`Parallel Execution (ADK ParallelAgent: OCR || Gemma 4 Audio)`** result (`SUPPORTED` + measured `seq -> par` speedup factor, or `NOT RECOMMENDED — using sequential` — carry **both** `optimal_workers` and the `parallel` probe directly into Step 3 as recommendations), and the **exact estimated time to run `--scan-static`** (`~Xs` for this video's frame count, zero AI/OCR).
+   Present the **exact** multi-worker effective `ms/frame` (**`Eff. ms/frame`**), **`Opt. Workers`** (`--workers N`, auto-swept across `1, 2, 4, ...` capped at **`<= 75%` VRAM** to avoid paging cliffs and auto-applied by `--workers 0`), **per-worker OCR VRAM + Gemma 4 VRAM**, both **`OCR only`** and co-resident **`OCR + --llm-guard`** worker budgets (`ocr_sweep_version = 3`), and exact `1.0 FPS`, `2.0 FPS`, and `All frames` OCR ETAs (zero `~15%` guessing), plus the **Local Gemma 4 Text Guard** table (`init time`, `ms/batch`, `ms/unique line`, `50 / 150 / 500 / 1,000` unique-line ETAs), the **Local Gemma 4 Audio PII** table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, `100% continuous speech` ETAs), the **`Parallel Execution (ADK ParallelAgent: OCR || Gemma 4 Audio)`** result (`SUPPORTED` + measured `seq -> par` speedup factor, or `NOT RECOMMENDED — using sequential` — carry **both** `optimal_workers` and the `parallel` probe directly into Step 3 as recommendations), and the **exact estimated time to run `--scan-static`** (`~Xs` for this video's frame count, zero AI/OCR). Immediately proceed to Step 2b `ask_question` in the same turn.
 
 2b. **Ask User About Optional 1-Pass Exact Static-Frame Analysis (`--scan-static`)**:
    Show the user the exact estimated scan duration printed in Step 2 (`~Xs`, decode + tile-diff only, zero AI/OCR) and use `ask_question`:
@@ -131,6 +138,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      ```
      Present the exact `static` / `dirty-ROI` (with avg area %) / `full-frame OCR` / `VLM keyframes` counts and the **`Tile mode (exact)`** ETA column.
    - **No — Skip static scan**: Proceed directly to Step 3 using the exact `1.0 FPS` / `2.0 FPS` / `All frames` ETAs.
+   Immediately proceed to Step 3 `ask_question` in the same turn.
 
 3. **Ask User to Pick Final OCR Model, Sampling, Execution Interface & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
    Use `ask_question` to confirm:
@@ -191,6 +199,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - If `--redact-audio` was used, report the `audio_redaction` block (`model`, `runtime`, `mode`, `chunks_checked`, `total_audio_sec`, and `flagged_segments` timestamps + categories — zero raw spoken transcript text).
    - If `--trace` was enabled, **always give the user the clickable [`https://ui.perfetto.dev`](https://ui.perfetto.dev) link** alongside the generated `<output_stem>_redaction_trace.perfetto.json` path (100% client-side drag-and-drop, zero upload).
    - If `--preview-frames` was enabled, check `./debug_redactions/` for annotated debug PNGs.
+   Immediately run Step 5a and call Step 5b `ask_question` in the same turn.
 
 ### Phase 2 — Post-Redaction Verification & Refinement *(ONLY after `<name>_redacted.mp4` exists)*
 
@@ -208,6 +217,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
     - **Cloud Gemini `read_file`** *(direct full-video multimodal QA)*
     - **Both** *(Local Gemma 4 Vision first → Cloud Gemini `read_file` second opinion — include computed ETAs from Step 5a; omit if Step 5a failed/unavailable)*
     - **Done (Automated Only)** *(skip visual QA)*
+    If **Local Gemma 4 Vision** or **Both** is selected, immediately call Step 6 `ask_question` in the same turn (never stop with a text-only summary).
 
 6. **Run Local Gemma 4 Vision Verification** *(if **Local Gemma 4 Vision** or **Both**)*:
    - Using the Step 5a numbers (zero `~15%` guessing), ask whether to run `--benchmark --benchmark-models "vlm" --scan-static` first for **exact** `keyframes` & `non-static` counts/ETAs (showing the computed `--scan-static` duration from Step 5a) or skip straight to choosing a sampling mode, then use `ask_question` to pick the **VLM sampling mode** (showing each option's computed ETA):
