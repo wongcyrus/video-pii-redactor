@@ -2793,8 +2793,8 @@ def process_video_frames_parallel(
                     y=det.y,
                     w=det.w,
                     h=det.h,
-                    t_start=round(ts, 4),
-                    t_end=round(t_end, 4),
+                    t_start=round(ts, 6),
+                    t_end=round(t_end, 6),
                     entity_types=[det.entity_type],
                 )
             )
@@ -3061,12 +3061,19 @@ def build_filtergraph_script(
 
     parts: list[str] = []
     in_pad = "[0:v]"
+    eps = 0.0005  # 0.5 ms: absorbs 4-decimal JSON rounding (±0.05 ms) & PTS float jitter up to 240 FPS
     for idx, seg in enumerate(segments):
         out_pad = "[vout]" if idx == len(segments) - 1 else f"[v{idx}]"
+        t0 = max(0.0, seg.t_start - eps)
+        t1 = (
+            (seg.t_end - eps)
+            if (seg.t_end - seg.t_start) > (2.0 * eps)
+            else (seg.t_end + eps)
+        )
         parts.append(
             f"{in_pad}drawbox=x={seg.x}:y={seg.y}:w={seg.w}:h={seg.h}:"
             f"color={box_color}@1.0:t=fill:"
-            f"enable='between(t,{seg.t_start:.3f},{seg.t_end:.3f})'{out_pad}"
+            f"enable='between(t,{t0:.6f},{t1:.6f})'{out_pad}"
         )
         in_pad = out_pad
     return ";\n".join(parts)

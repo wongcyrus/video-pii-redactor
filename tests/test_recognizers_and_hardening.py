@@ -819,5 +819,54 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             self.assertFalse((pathlib.Path(td) / "guard_bench_redaction_report.json").exists())
 
 
+class TestFiltergraphTimestampPrecision(unittest.TestCase):
+    @staticmethod
+    def _parse_between(script: str) -> list[tuple[float, float]]:
+        return [
+            (float(a), float(b))
+            for a, b in re.findall(r"between\(t,([0-9.]+),([0-9.]+)\)", script)
+        ]
+
+    def test_60fps_single_frame_segments_cover_exact_pts_without_bleed(self) -> None:
+        segs = [
+            rvp.RedactionSegment(
+                x=0, y=683, w=441, h=40, t_start=6.1167, t_end=6.1333, entity_types=["EMAIL_ADDRESS"]
+            ),
+            rvp.RedactionSegment(
+                x=0, y=480, w=286, h=38, t_start=6.1667, t_end=6.1833, entity_types=["EMAIL_ADDRESS"]
+            ),
+        ]
+        script = rvp.build_filtergraph_script(segs, rvp.RedactionMode.BOX)
+        bounds = self._parse_between(script)
+        self.assertEqual(len(bounds), 2)
+
+        a1, b1 = bounds[0]
+        self.assertLess(366 / 60.0, a1)
+        self.assertTrue(a1 <= 367 / 60.0 <= b1, f"Frame 367 ({367/60:.6f}) missed [{a1}, {b1}]")
+        self.assertGreater(368 / 60.0, b1)
+
+        a2, b2 = bounds[1]
+        self.assertLess(369 / 60.0, a2)
+        self.assertTrue(a2 <= 370 / 60.0 <= b2, f"Frame 370 ({370/60:.6f}) missed [{a2}, {b2}]")
+        self.assertGreater(371 / 60.0, b2)
+
+    def test_zero_start_clamps_and_tiny_interval_stays_ordered(self) -> None:
+        segs = [
+            rvp.RedactionSegment(
+                x=10, y=10, w=100, h=20, t_start=0.0, t_end=0.0167, entity_types=["PERSON"]
+            ),
+            rvp.RedactionSegment(
+                x=10, y=10, w=100, h=20, t_start=1.0, t_end=1.0005, entity_types=["PERSON"]
+            ),
+        ]
+        script = rvp.build_filtergraph_script(segs, rvp.RedactionMode.BOX)
+        self.assertIn("between(t,0.000000,", script)
+        bounds = self._parse_between(script)
+        self.assertEqual(bounds[0][0], 0.0)
+        self.assertTrue(bounds[0][0] <= 0.0 <= bounds[0][1])
+        self.assertGreater(1 / 60.0, bounds[0][1])
+        self.assertLess(bounds[1][0], bounds[1][1])
+
+
 if __name__ == "__main__":
     unittest.main()
