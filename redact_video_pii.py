@@ -1267,12 +1267,14 @@ def _build_rapidocr_v3(use_cuda: bool, resolved_model: str):
     model_type = ModelType.SERVER if resolved_model == "server" else ModelType.MOBILE
     params = {
         "Global.log_level": "error",
+        # Desktop screen recordings are always upright (0 deg); skipping the 180 deg
+        # orientation classifier cuts latency and avoids rotating dense UI tokens.
+        "Global.use_cls": False,
         "EngineConfig.onnxruntime.use_cuda": use_cuda,
         "Det.engine_type": EngineType.ONNXRUNTIME,
         "Det.lang_type": LangDet.CH,
         "Det.model_type": model_type,
         "Det.ocr_version": OCRVersion.PPOCRV5,
-        "Cls.engine_type": EngineType.ONNXRUNTIME,
         "Rec.engine_type": EngineType.ONNXRUNTIME,
         "Rec.lang_type": LangRec.CH,
         "Rec.model_type": model_type,

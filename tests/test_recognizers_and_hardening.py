@@ -373,6 +373,23 @@ class TestRapidOcrV3AndModelSelection(unittest.TestCase):
         self.assertEqual(rvp._resolve_ocr_model("auto", use_cuda=True), "server")
         self.assertEqual(rvp._resolve_ocr_model("mobile", use_cuda=True), "mobile")
 
+    def test_build_rapidocr_v3_disables_cls_for_desktop_recordings(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_rapid_ocr(params=None):
+            captured["params"] = params
+            return object()
+
+        with patch("rapidocr.RapidOCR", side_effect=fake_rapid_ocr):
+            rvp._build_rapidocr_v3(use_cuda=True, resolved_model="server")
+
+        self.assertIn("params", captured)
+        params = captured["params"]
+        self.assertIs(params["Global.use_cls"], False)
+        self.assertIs(params["EngineConfig.onnxruntime.use_cuda"], True)
+        self.assertEqual(params["Det.model_type"].name, "SERVER")
+        self.assertEqual(params["Rec.model_type"].name, "SERVER")
+
     def test_extract_ocr_lines_rapidocr_v3_and_legacy_outputs(self) -> None:
         from types import SimpleNamespace
 
