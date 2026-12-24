@@ -192,8 +192,8 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--vlm-verify-only` | `false` | Standalone Phase 2 verification on an existing redacted video — skips OCR, Presidio, and FFmpeg. Updates `<base>_redaction_report.json` in place when present alongside `*_redacted.mp4`, otherwise writes `<stem>_vlm_verification.json`. |
 | `--vlm-verify-mode` | `keyframes` | Frame selection for `--vlm-verify` / `--vlm-verify-only`: `keyframes` (scene changes), `sample` (at `--vlm-verify-fps`), `non-static` (all changed frames), or `all` (every frame). |
 | `--vlm-verify-fps` | `1.0` | Sampling rate in FPS when `--vlm-verify-mode sample` is used (`0.1`–`30.0`). |
-| `--benchmark` | `false` | Instant header metadata + 3-frame seek (`15%`, `50%`, `85%`) benchmark — zero full-video scan. Prints measured `ms/frame` and honest ETA tables (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `all frames`) and exits `0` without writing `_redacted.mp4` or `_redaction_report.json`. |
-| `--benchmark-models` | `v5-mobile,v5-server` | Comma-separated candidates for `--benchmark`: `v5-mobile`, `v5-server`, `tesseract`, `vlm` (pass `"vlm"` in Phase 2 on `<name>_redacted.mp4`). |
+| `--benchmark` | `false` | Instant header metadata + 3-frame seek (`15%`, `50%`, `85%`) benchmark — zero full-video scan, zero raw PII logged. Prints measured `ms/frame` and honest ETA tables (OCR: `1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `all frames`; `llm-guard`: init time, `ms/batch`, `ms/unique line`, unique-line ETAs) and exits `0` without writing `_redacted.mp4` or `_redaction_report.json`. |
+| `--benchmark-models` | `v5-mobile,v5-server,llm-guard` | Comma-separated candidates for `--benchmark`: `v5-mobile`, `v5-server`, `tesseract`, `llm-guard`, `vlm` (gracefully skips `llm-guard` if not installed; pass `"vlm"` in Phase 2 on `<name>_redacted.mp4`). |
 | `--segments-json` | `None` | Skip OCR/Presidio entirely and render directly from a masking JSON file (either a full report dict with `"segments"` or a JSON list of segment objects). |
 
 ### Practical PowerShell Examples
@@ -233,11 +233,12 @@ python redact_video_pii.py .\lecture_recording.mp4 --ocr-engine tesseract
 python redact_video_pii.py .\lecture_recording.mp4 --sample --sample-fps 4.0 --scene-threshold 10.0
 ```
 
-**Phase 1 — Instant 3-frame seek OCR benchmark (zero full-video scan, touches no output files):**
+**Phase 1 — Instant 3-frame seek OCR & Gemma guard benchmark (zero full-video scan, touches no output files):**
 ```powershell
 python redact_video_pii.py .\lecture_recording.mp4 --benchmark
+# Defaults to "v5-mobile,v5-server,llm-guard" (gracefully skips llm-guard if not installed).
 # Or specify candidates explicitly:
-python redact_video_pii.py .\lecture_recording.mp4 --benchmark --benchmark-models "v5-mobile,v5-server,tesseract"
+python redact_video_pii.py .\lecture_recording.mp4 --benchmark --benchmark-models "v5-mobile,v5-server,tesseract,llm-guard"
 ```
 
 **Phase 2 — Instant VLM benchmark & standalone offline Gemma 4 Vision QA (no OCR or FFmpeg re-render):**

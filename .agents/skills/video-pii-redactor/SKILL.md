@@ -94,21 +94,22 @@ Before running redaction, verify and ensure every required dependency is install
 
 Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run data, never decode the whole video during `--benchmark`, and never ask for VLM verification sampling before `<name>_redacted.mp4` exists.
 
-### Phase 1 — OCR Benchmark & Redaction (on `<input_video.mp4>`)
+### Phase 1 — OCR & Guard Benchmark & Redaction (on `<input_video.mp4>`)
 
-1. **Ask User to Pick OCR Candidate Models to Benchmark** (skip to Step 3 if the user already specified exact flags):
-   Use `ask_question` to let the user choose which OCR candidates to test on their hardware (multi-select, plus **"Skip benchmark"** if they already know their preferred model):
+1. **Ask User to Pick Phase 1 Candidate Models to Benchmark** (skip to Step 3 if the user already specified exact flags):
+   Use `ask_question` to let the user choose which Phase 1 candidates to test on their hardware (multi-select, plus **"Skip benchmark"** if they already know their preferred model):
    - **`PP-OCRv5 mobile`** (`v5-mobile`): ~20 MB ONNX, fast, unified EN + 繁/簡中.
    - **`PP-OCRv5 server`** (`v5-server`): ~165 MB ONNX, highest dense-UI / table accuracy.
    - **`Tesseract`** (`tesseract`): CPU `eng + chi_tra` fallback (`2.0×` upscale).
+   - **`Gemma 4 E2B text guard`** (`llm-guard`, `--llm-guard`): ~2.6 GB LiteRT-LM (Python 3.11–3.12, auto GPU/CPU), in-process second-pass OCR text check — measures init time, `ms/batch` (16 lines), `ms/unique line`, and unique-line ETAs.
 
-2. **Run Instant 3-Frame Seek OCR Benchmark** (unless the user skipped benchmarking):
-   Reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) — **zero full-video scan**, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
+2. **Run Instant 3-Frame Seek Benchmark** (unless the user skipped benchmarking):
+   Reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) — **zero full-video scan**, zero raw PII logged, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
    ```powershell
    python redact_video_pii.py "<input_video.mp4>" --benchmark --benchmark-models "<selected>"
    ```
-   *(Omitting `--benchmark-models` defaults to `"v5-mobile,v5-server"`.)*
-   Present the measured `ms/frame` and honest ETA columns (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames worst-case`) to the user.
+   *(Omitting `--benchmark-models` defaults to `"v5-mobile,v5-server,llm-guard"` and gracefully skips `llm-guard` if `google-adk`/`litert-lm`/the model is not installed.)*
+   Present the measured `ms/frame` and honest OCR ETA columns (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames worst-case`), plus the **Local Gemma 4 Text Guard** ETA table (`init time`, `ms/batch`, `ms/unique line`, and `50 / 150 / 500 / 1,000` unique-line ETAs) if `llm-guard` was benchmarked.
 
 3. **Ask User to Pick Final OCR Model, Sampling & Redaction Flags**:
    Use `ask_question` to confirm:
@@ -122,6 +123,8 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      - `--custom-terms`: Comma-separated PII blocklist or path to a `.txt` file (names/usernames only — never module or institution names).
      - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
      - `--preview-frames`: Save annotated debug PNGs to `./debug_redactions/`.
+
+   > **Benchmark Guard Rail:** If the user enables `--llm-guard` in Step 3 without having benchmarked `llm-guard` in Step 2, run `python redact_video_pii.py "<input_video.mp4>" --benchmark --benchmark-models "llm-guard"` first, show them the measured ETA table, and confirm before launching Step 4. Never start a Gemma 4 guard run without showing its local benchmark & time estimate first.
 
    Keep these defaults unless the user asks to change them: `--gpu` (auto CUDA/NVENC with CPU fallback; `--no-gpu` forces CPU), `--workers 0` (auto-tune), and `--resume` (automatic checkpoint resume). For `--llm-guard-prompt`, copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists following the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol).
 

@@ -3650,7 +3650,7 @@ def run_hardware_benchmark(
     if models_arg:
         requested = [m.strip().lower() for m in models_arg.split(",") if m.strip()]
     else:
-        requested = ["v5-mobile", "v5-server"]
+        requested = ["v5-mobile", "v5-server", "llm-guard"]
 
     has_v3 = _has_rapidocr_v3()
     cuda_ok = (
@@ -3683,6 +3683,7 @@ def run_hardware_benchmark(
     ocr_table.add_column(f"~15% non-static est. ({f_est_15:,})", justify="right")
     ocr_table.add_column(f"All frames worst-case ({total_frames:,})", justify="right")
     ocr_rows = 0
+    captured_ocr_lines: list[str] = []
 
     for name in requested:
         if name in ("v5-mobile", "v5-server"):
@@ -3694,12 +3695,20 @@ def run_hardware_benchmark(
                     if has_v3
                     else _get_rapidocr(use_cuda=cuda_ok, resolved_model=tier)
                 )
-                _parse_rapidocr_output(engine(sample_frames[0]))
+                first_entries = _parse_rapidocr_output(engine(sample_frames[0]))
+                if not captured_ocr_lines and first_entries:
+                    captured_ocr_lines.extend(
+                        str(t).strip() for _, t, _ in first_entries if str(t).strip()
+                    )
                 times: list[float] = []
                 for frm in sample_frames[1:3]:
                     t0 = time.monotonic()
-                    _parse_rapidocr_output(engine(frm))
+                    entries = _parse_rapidocr_output(engine(frm))
                     times.append(time.monotonic() - t0)
+                    if entries and len(captured_ocr_lines) < 48:
+                        captured_ocr_lines.extend(
+                            str(t).strip() for _, t, _ in entries if str(t).strip()
+                        )
                 avg_s = sum(times) / len(times)
                 ocr_table.add_row(
                     f"PP-OCRv5 {tier}" if has_v3 else f"PP-OCRv4 legacy ({tier})",
@@ -3744,6 +3753,89 @@ def run_hardware_benchmark(
 
     if ocr_rows:
         console.print(ocr_table)
+
+    if "llm-guard" in requested:
+        guard = None
+        try:
+            # Reuse OCR lines from the 3 seeked frames when available; otherwise extract
+            # quickly with RapidOCR mobile/legacy so --benchmark-models llm-guard works standalone.
+            if not captured_ocr_lines:
+                try:
+                    probe_engine = (
+                        _build_rapidocr_v3(use_cuda=cuda_ok, resolved_model="mobile")
+                        if has_v3
+                        else _get_rapidocr(use_cuda=cuda_ok, resolved_model="mobile")
+                    )
+                    for frm in sample_frames[:3]:
+                        for _, txt, _ in _parse_rapidocr_output(probe_engine(frm)):
+                            clean_txt = str(txt).strip()
+                            if clean_txt:
+                                captured_ocr_lines.append(clean_txt)
+                except Exception:
+                    pass
+
+            unique_sample_lines = list(dict.fromkeys(captured_ocr_lines))
+            sample_unique_count = len(unique_sample_lines)
+            # Ensure 3 distinct 16-line batches (48 unique lines) so _cache never short-circuits
+            batch_pool = list(unique_sample_lines[:48])
+            pad_idx = 1
+            while len(batch_pool) < 48:
+                synth = f"Dashboard menu item {pad_idx}: status ready"
+                if synth not in batch_pool:
+                    batch_pool.append(synth)
+                pad_idx += 1
+            batch_0 = batch_pool[0:16]
+            batch_1 = batch_pool[16:32]
+            batch_2 = batch_pool[32:48]
+
+            t_init = time.monotonic()
+            guard = LlmPiiGuard(model=llm_guard_model, try_gpu=use_gpu)
+            init_s = time.monotonic() - t_init
+
+            # 1 warm-up batch + 2 timed batches (zero raw text logged)
+            guard._check_batch(batch_0)
+            guard_times: list[float] = []
+            for b in (batch_1, batch_2):
+                t_b = time.monotonic()
+                guard._check_batch(b)
+                guard_times.append(time.monotonic() - t_b)
+            avg_batch_s = sum(guard_times) / len(guard_times)
+            avg_line_s = avg_batch_s / 16.0
+
+            guard_table = Table(
+                title=f"Local Gemma 4 Text Guard Benchmark (--llm-guard, {guard.model}, litert-lm ({guard.backend}))"
+            )
+            guard_table.add_column("Workload (unique OCR lines)", style="bold")
+            guard_table.add_column("Batches (16/batch)", justify="right")
+            guard_table.add_column("Est. Guard Time (incl. init)", justify="right")
+            for workload_label, batches in (
+                ("50 unique lines (short clip ~30s)", 4),
+                ("150 unique lines (typical 1-3 min)", 10),
+                ("500 unique lines (long / multi-screen)", 32),
+                ("1,000 unique lines (dense multi-portal)", 63),
+            ):
+                guard_table.add_row(
+                    workload_label,
+                    f"{batches}",
+                    _format_duration(init_s + batches * avg_batch_s),
+                )
+            console.print(guard_table)
+            console.print(
+                f"[dim]Init: {init_s:.1f}s | {avg_batch_s * 1000.0:.0f} ms/batch (16 lines) = "
+                f"{avg_line_s * 1000.0:.1f} ms/unique line | Observed {sample_unique_count} "
+                "unique OCR lines across the 3 seeked frames (cache deduplicates repeated lines "
+                "globally across frames; no raw text logged).[/dim]"
+            )
+        except Exception as exc:
+            console.print(
+                f"[yellow]LLM Guard benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
+            )
+        finally:
+            if guard is not None:
+                try:
+                    guard.close()
+                except Exception:
+                    pass
 
     if "vlm" in requested:
         try:
@@ -4057,7 +4149,7 @@ def main(
     benchmark_models: Optional[str] = typer.Option(
         None,
         "--benchmark-models",
-        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,vlm (defaults to v5-mobile,v5-server).",
+        help="Comma-separated models for --benchmark: v5-mobile,v5-server,tesseract,llm-guard,vlm (defaults to v5-mobile,v5-server,llm-guard).",
     ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""

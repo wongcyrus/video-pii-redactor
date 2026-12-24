@@ -779,6 +779,45 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             self.assertTrue(sidecar.is_file())
             self.assertTrue(json.loads(sidecar.read_text(encoding="utf-8"))["passed"])
 
+    def test_benchmark_llm_guard_uses_3_frame_seek_and_closes_guard(self) -> None:
+        from typer.testing import CliRunner
+
+        runner = CliRunner()
+        batch_calls: list[int] = []
+        guard_closed = False
+
+        class FakeGuard:
+            def __init__(self, model=None, try_gpu=False):
+                self.model = "gemma-4-E2B-it"
+                self.backend = "gpu"
+
+            def _check_batch(self, batch):
+                batch_calls.append(len(batch))
+
+            def close(self):
+                nonlocal guard_closed
+                guard_closed = True
+
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "guard_bench.mp4"
+            self._write_scene_clip(clip)
+            with (
+                patch.object(rvp, "LlmPiiGuard", FakeGuard),
+                patch.object(rvp, "_build_rapidocr_v3", return_value=lambda _img: None),
+                patch.object(rvp, "_parse_rapidocr_output", return_value=[]),
+            ):
+                res = runner.invoke(
+                    rvp.app,
+                    [str(clip), "--benchmark", "--benchmark-models", "llm-guard"],
+                    env={"COLUMNS": "160"},
+                )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertEqual(batch_calls, [16, 16, 16])
+            self.assertTrue(guard_closed)
+            self.assertIn("Local Gemma 4 Text Guard Benchmark", res.output)
+            self.assertFalse((pathlib.Path(td) / "guard_bench_redacted.mp4").exists())
+            self.assertFalse((pathlib.Path(td) / "guard_bench_redaction_report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
