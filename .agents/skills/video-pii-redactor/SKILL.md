@@ -109,13 +109,22 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - **`Gemma 4 E2B audio PII filter`** (`audio`, `--redact-audio`): ~2.6 GB LiteRT-LM native audio (zero Whisper needed; Python 3.11–3.12, auto GPU/CPU), surgical mute/bleep of spoken PII — measures init time, `ms / 3s chunk`, real-time speed factor, and `~70% speech est.` / `100% continuous speech` ETAs.
    - **Skip benchmark**: Proceed directly to Step 3 without local benchmark numbers (explicit exception allowing Step 3 to list all installed models).
 
-2. **Run Instant Cached / 3-Frame Seek Benchmark** (unless the user skipped benchmarking):
+2. **Run Instant Hardware Benchmark — Zero Guessing** (unless the user skipped benchmarking):
    Checks the **per-machine hardware benchmark cache** first (keyed by GPU/CPU + resolution bucket, zero PII or video paths stored). On a cache hit, **zero frames are decoded and zero models are loaded** — instant ETAs are printed from video header metadata alone (`< 0.2s` lookup; pass `--refresh-benchmark` to re-measure). On a cache miss, reads header metadata only and seeks directly to 3 evenly spaced frames (`15%`, `50%`, `85%`) and, when `audio` is selected, three `3.0s` audio chunks (`15%`, `50%`, `85%`) — **zero full-video/audio scan**, zero raw PII or transcript logged, and does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`:
    ```powershell
    python redact_video_pii.py "<input_video.mp4>" --benchmark --benchmark-models "<selected>"
    ```
    *(Valid tokens: `v5-mobile`, `v5-server`, `tesseract`, `llm-guard`, `audio`, `vlm`. Omitting `--benchmark-models` defaults to **all 5 Phase 1 models**: `"v5-mobile,v5-server,tesseract,llm-guard,audio"`, gracefully skipping any optional model not installed. Pass `--refresh-benchmark` to bypass the local cache.)*
-   Present the measured `ms/frame` and honest OCR ETA columns (`1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames worst-case`), plus the **Local Gemma 4 Text Guard** ETA table (`init time`, `ms/batch`, `ms/unique line`, and `50 / 150 / 500 / 1,000` unique-line ETAs) if `llm-guard` was benchmarked, and the **Local Gemma 4 Audio PII** ETA table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, and `100% continuous speech` ETAs) if `audio` was benchmarked.
+   Present the **exact** `1.0 FPS`, `2.0 FPS`, and `All frames` OCR ETAs (zero `~15%` guessing), plus the **Local Gemma 4 Text Guard** table (`init time`, `ms/batch`, `ms/unique line`, `50 / 150 / 500 / 1,000` unique-line ETAs), the **Local Gemma 4 Audio PII** table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, `100% continuous speech` ETAs), and the **exact estimated time to run `--scan-static`** (`~Xs` for this video's frame count, zero AI/OCR).
+
+2b. **Ask User About Optional 1-Pass Exact Static-Frame Analysis (`--scan-static`)**:
+   Show the user the exact estimated scan duration printed in Step 2 (`~Xs`, decode + tile-diff only, zero AI/OCR) and use `ask_question`:
+   - **Yes — Run `--benchmark --scan-static`**: Execute one decode-only pass (instant hardware cache + exact static/motion counts):
+     ```powershell
+     python redact_video_pii.py "<input_video.mp4>" --benchmark --scan-static
+     ```
+     Present the exact `static` / `dirty-ROI` (with avg area %) / `full-frame OCR` / `VLM keyframes` counts and the **`Tile mode (exact)`** ETA column.
+   - **No — Skip static scan**: Proceed directly to Step 3 using the exact `1.0 FPS` / `2.0 FPS` / `All frames` ETAs.
 
 3. **Ask User to Pick Final OCR Model, Sampling & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
    Use `ask_question` to confirm:
@@ -168,7 +177,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
      python redact_video_pii.py "<name>_redacted.mp4" --benchmark --benchmark-models "vlm"
      ```
      If the `vlm` benchmark fails or is unavailable, **do NOT offer VLM sampling modes (`keyframes` / `sample` / `non-static` / `all`)** — report the reason and fall back cleanly to **Cloud Gemini `read_file`** or **Done**.
-   - Only after the `vlm` benchmark succeeds, show the measured `ms/frame` and ETAs (`Reused conv` vs `Fresh conv` across `0.5 FPS`, `1.0 FPS`, `2.0 FPS`, `~15% non-static est.`, `All frames`; note `keyframes` depends on scene transitions), then use `ask_question` to pick the **VLM sampling mode**:
+   - Only after the `vlm` benchmark succeeds, show the measured `ms/frame`, exact `0.5 FPS`, `1.0 FPS`, `2.0 FPS`, and `All frames` ETAs (`Reused conv` vs `Fresh conv`, zero `~15%` guessing), and the exact estimated `--scan-static` duration (`~Xs`). Ask whether to run `--benchmark --benchmark-models "vlm" --scan-static` first for **exact** `keyframes` & `non-static` counts/ETAs (or skip straight to choosing a sampling mode), then use `ask_question` to pick the **VLM sampling mode**:
      - `keyframes` *(fastest — scene changes only)*
      - `sample` *(`--vlm-verify-fps 0.5 / 1.0 / 2.0`)*
      - `non-static` *(all changed frames)*

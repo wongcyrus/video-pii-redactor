@@ -5132,18 +5132,208 @@ def _read_video_header(video_path: Path) -> tuple[int, float, float, int, int]:
     return total_frames, fps, duration_sec, width, height
 
 
+def _measure_tile_scan_ms_per_frame(video_path: Path, max_frames: int = 24) -> float:
+    """Measure steady-state sequential decode + 960x540 tile-diff ms/frame on a short sample."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return 0.0
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if total_frames > max_frames * 2:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_frames * 0.15))
+
+        prev_tile: Optional[np.ndarray] = None
+        elapsed_list: list[float] = []
+        read_count = 0
+        while read_count < max_frames:
+            t0 = time.monotonic()
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+            curr_tile = _prepare_tile_frame(frame)
+            if prev_tile is not None:
+                _detect_dirty_tiles(prev_tile, curr_tile, width, height)
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            # Skip the very first frame (seek/decoder warm-up) when multiple frames are read
+            if read_count > 0:
+                elapsed_list.append(dt_ms)
+            prev_tile = curr_tile
+            read_count += 1
+        if not elapsed_list:
+            return 0.0
+        return sum(elapsed_list) / len(elapsed_list)
+    finally:
+        cap.release()
+
+
+def _scan_video_static_profile(
+    video_path: Path,
+    scene_threshold: float = 12.0,
+    static_refresh_frames: int = 120,
+    scene_cooldown_sec: float = 0.25,
+) -> dict[str, object]:
+    """
+    Single sequential decode-only pass (zero OCR / zero AI) computing exact
+    static, Dirty-ROI, full-frame OCR, and VLM keyframe / non-static counts.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Failed to open video file: {video_path}")
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    if fps <= 0:
+        fps = 30.0
+    est_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    frame_area = float(max(width * height, 1))
+
+    static_frames = 0
+    roi_frames = 0
+    full_ocr_frames = 0
+    roi_area_ratios: list[float] = []
+
+    last_tile_bgr: Optional[np.ndarray] = None
+    consecutive_static = 0
+
+    # VLM exact counts (same single decode pass, 320x180 gray)
+    keyframes = 0
+    non_static_vlm_frames = 0
+    prev_small_gray: Optional[np.ndarray] = None
+    last_kf_gray: Optional[np.ndarray] = None
+    last_kf_t = -1e9
+    last_vlm_static_gray: Optional[np.ndarray] = None
+    vlm_consecutive_static = 0
+
+    t_start = time.monotonic()
+    frame_idx = 0
+    try:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[bold cyan]Scanning frames for exact static/motion profile[/bold cyan]"),
+            BarColumn(),
+            TextColumn("{task.completed}/{task.total} frames"),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            console=console,
+        ) as progress:
+            task_id = progress.add_task("scan_static", total=max(est_total, 1))
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                ts = frame_idx / fps
+
+                # Tile-mode exact classification (matches process_video_frames_parallel)
+                curr_tile = _prepare_tile_frame(frame)
+                force_refresh = (
+                    static_refresh_frames > 0 and consecutive_static >= static_refresh_frames
+                )
+                if last_tile_bgr is None or force_refresh:
+                    full_ocr_frames += 1
+                    consecutive_static = 0
+                    last_tile_bgr = curr_tile
+                else:
+                    dirty_count, roi_box = _detect_dirty_tiles(
+                        last_tile_bgr, curr_tile, width, height
+                    )
+                    if dirty_count == 0 or roi_box is None:
+                        static_frames += 1
+                        consecutive_static += 1
+                    elif roi_box == (0, 0, width, height):
+                        full_ocr_frames += 1
+                        consecutive_static = 0
+                        last_tile_bgr = curr_tile
+                    else:
+                        roi_frames += 1
+                        rx1, ry1, rx2, ry2 = roi_box
+                        roi_area_ratios.append(((rx2 - rx1) * (ry2 - ry1)) / frame_area)
+                        consecutive_static += 1
+                        last_tile_bgr = curr_tile
+
+                # Exact VLM keyframes + non-static counts
+                small_gray = cv2.cvtColor(
+                    cv2.resize(frame, (320, 180), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
+                is_kf = False
+                if frame_idx == 0:
+                    is_kf = True
+                elif (
+                    prev_small_gray is not None and (ts - last_kf_t) >= scene_cooldown_sec
+                ):
+                    diff_prev = float(np.mean(cv2.absdiff(prev_small_gray, small_gray)))
+                    diff_last = (
+                        float(np.mean(cv2.absdiff(last_kf_gray, small_gray)))
+                        if last_kf_gray is not None
+                        else diff_prev
+                    )
+                    if diff_prev >= scene_threshold or diff_last >= (scene_threshold * 1.5):
+                        is_kf = True
+                if is_kf:
+                    keyframes += 1
+                    last_kf_t = ts
+                    last_kf_gray = small_gray
+                prev_small_gray = small_gray
+
+                vlm_is_static = (
+                    last_vlm_static_gray is not None
+                    and _is_static_frame(last_vlm_static_gray, small_gray)
+                )
+                vlm_force = (
+                    static_refresh_frames > 0
+                    and vlm_consecutive_static >= static_refresh_frames
+                )
+                if vlm_is_static and not vlm_force:
+                    vlm_consecutive_static += 1
+                else:
+                    non_static_vlm_frames += 1
+                    vlm_consecutive_static = 0
+                    last_vlm_static_gray = small_gray
+
+                frame_idx += 1
+                progress.update(task_id, advance=1)
+    finally:
+        cap.release()
+
+    scan_wall_sec = time.monotonic() - t_start
+    duration_sec = frame_idx / fps if fps > 0 else 0.0
+    avg_roi_area_ratio = (
+        sum(roi_area_ratios) / len(roi_area_ratios) if roi_area_ratios else 0.0
+    )
+    return {
+        "total_frames": frame_idx,
+        "static_frames": static_frames,
+        "roi_frames": roi_frames,
+        "full_ocr_frames": full_ocr_frames,
+        "avg_roi_area_ratio": avg_roi_area_ratio,
+        "keyframes": keyframes,
+        "non_static_vlm_frames": non_static_vlm_frames,
+        "scan_wall_sec": scan_wall_sec,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "duration_sec": duration_sec,
+    }
+
+
 def run_hardware_benchmark(
     video_path: Path,
     models_arg: Optional[str] = None,
     use_gpu: bool = True,
     llm_guard_model: str = LLM_GUARD_DEFAULT_MODEL,
     refresh_benchmark: bool = False,
+    scan_static: bool = False,
+    scene_threshold: float = 12.0,
+    static_refresh_frames: int = 120,
 ) -> None:
     """
     Instant-seek hardware benchmark with per-machine caching: reads video header
     metadata first (< 50ms) and only seeks 3 frames / 3 audio chunks for cache
-    misses. Prints privacy-safe Rich ETA tables without creating or modifying
-    any redacted video or audit report.
+    misses. Pass `scan_static=True` for one decode-only pass (zero OCR/AI) that
+    computes exact static, Dirty-ROI, full-frame, and VLM keyframe counts & ETAs.
     """
     total_frames, fps, duration_sec, width, height = _read_video_header(video_path)
 
@@ -5229,7 +5419,63 @@ def run_hardware_benchmark(
     f_05fps = max(1, int(round(duration_sec * 0.5)))
     f_1fps = max(1, int(round(duration_sec * 1.0)))
     f_2fps = max(1, int(round(duration_sec * 2.0)))
-    f_est_15 = max(1, int(round(total_frames * 0.15)))
+
+    # Measure & cache decode + 960x540 tile-scan speed (ms/frame) under the WxH bucket
+    scan_profile_key = _hardware_profile_key(
+        use_gpu=use_gpu,
+        width=width,
+        height=height,
+        llm_guard_model=llm_guard_model,
+        resolution_independent=False,
+    )
+    scan_bucket = cache_entries.get(scan_profile_key)
+    scan_ms_per_frame = 0.0
+    if (
+        not refresh_benchmark
+        and isinstance(scan_bucket, dict)
+        and isinstance(scan_bucket.get("__tile_scan__"), dict)
+    ):
+        scan_ms_per_frame = float(scan_bucket["__tile_scan__"].get("scan_ms_per_frame", 0.0))
+    else:
+        scan_ms_per_frame = _measure_tile_scan_ms_per_frame(video_path)
+        if scan_ms_per_frame > 0.0:
+            if not isinstance(scan_bucket, dict):
+                scan_bucket = {}
+                cache_entries[scan_profile_key] = scan_bucket
+            scan_bucket["__tile_scan__"] = {"scan_ms_per_frame": round(scan_ms_per_frame, 4)}
+            cache_dirty = True
+
+    static_profile: Optional[dict[str, object]] = None
+    if scan_static:
+        static_profile = _scan_video_static_profile(
+            video_path=video_path,
+            scene_threshold=scene_threshold,
+            static_refresh_frames=static_refresh_frames,
+        )
+        total_frames = int(static_profile["total_frames"])
+        fps = float(static_profile["fps"])
+        duration_sec = float(static_profile["duration_sec"])
+        f_05fps = max(1, int(round(duration_sec * 0.5)))
+        f_1fps = max(1, int(round(duration_sec * 1.0)))
+        f_2fps = max(1, int(round(duration_sec * 2.0)))
+        sp_static = int(static_profile["static_frames"])
+        sp_roi = int(static_profile["roi_frames"])
+        sp_full = int(static_profile["full_ocr_frames"])
+        sp_roi_area = float(static_profile["avg_roi_area_ratio"])
+        sp_kf = int(static_profile["keyframes"])
+        static_pct = (sp_static * 100.0 / total_frames) if total_frames > 0 else 0.0
+        console.print(
+            f"[bold cyan]Exact Static-Frame Profile:[/bold cyan] {total_frames:,} frames -> "
+            f"{sp_static:,} static ({static_pct:.1f}% skipped) | "
+            f"{sp_roi:,} dirty-ROI (avg {sp_roi_area * 100.0:.0f}% area) | "
+            f"{sp_full:,} full-frame OCR | {sp_kf:,} VLM keyframes"
+        )
+    elif scan_ms_per_frame > 0.0:
+        est_scan_str = _format_duration(total_frames * (scan_ms_per_frame / 1000.0))
+        console.print(
+            f"[dim]Optional 1-pass exact static-frame scan (--scan-static): est. {est_scan_str} "
+            f"({total_frames:,} frames @ {scan_ms_per_frame:.2f} ms/frame, zero OCR/AI)[/dim]"
+        )
 
     ocr_table = Table(title="OCR Model Benchmark & Local ETA (3-frame seek: 1 warm-up + 2 timed)")
     ocr_table.add_column("Model", style="bold")
@@ -5237,26 +5483,47 @@ def run_hardware_benchmark(
     ocr_table.add_column("Avg ms/frame", justify="right")
     ocr_table.add_column(f"1.0 FPS ({f_1fps:,})", justify="right")
     ocr_table.add_column(f"2.0 FPS ({f_2fps:,})", justify="right")
-    ocr_table.add_column(f"~15% non-static est. ({f_est_15:,})", justify="right")
-    ocr_table.add_column(f"All frames worst-case ({total_frames:,})", justify="right")
+    if static_profile is not None:
+        ocr_table.add_column("Tile mode (exact)", justify="right")
+    ocr_table.add_column(f"All frames ({total_frames:,})", justify="right")
     ocr_rows = 0
     captured_ocr_lines: list[str] = []
+
+    def _add_ocr_row(label: str, backend: str, avg_s: float) -> None:
+        nonlocal ocr_rows
+        row = [
+            label,
+            backend,
+            f"{avg_s * 1000.0:.1f}",
+            _estimate_eta_str(f_1fps, avg_s),
+            _estimate_eta_str(f_2fps, avg_s),
+        ]
+        if static_profile is not None:
+            sp_full = int(static_profile["full_ocr_frames"])
+            sp_roi = int(static_profile["roi_frames"])
+            sp_roi_area = float(static_profile["avg_roi_area_ratio"])
+            tile_est_s = sp_full * avg_s + sp_roi * avg_s * max(0.25, sp_roi_area)
+            row.append(_format_duration(tile_est_s) if tile_est_s > 0.0 else "0s")
+        row.append(_estimate_eta_str(total_frames, avg_s))
+        ocr_table.add_row(*row)
+        ocr_rows += 1
+
+    def _add_ocr_empty_row(label: str, backend: str) -> None:
+        nonlocal ocr_rows
+        dashes = ["-"] * (5 if static_profile is not None else 4)
+        ocr_table.add_row(label, backend, *dashes)
+        ocr_rows += 1
 
     for name in requested:
         if name in ("v5-mobile", "v5-server"):
             if name in cached_results:
                 rec = cached_results[name]
                 avg_s = float(rec["avg_s"])
-                ocr_table.add_row(
+                _add_ocr_row(
                     str(rec.get("label", name)),
                     f"{rec.get('backend', 'CPU')} (cached)",
-                    f"{avg_s * 1000.0:.1f}",
-                    _estimate_eta_str(f_1fps, avg_s),
-                    _estimate_eta_str(f_2fps, avg_s),
-                    _estimate_eta_str(f_est_15, avg_s),
-                    _estimate_eta_str(total_frames, avg_s),
+                    avg_s,
                 )
-                ocr_rows += 1
                 continue
             tier = "mobile" if name == "v5-mobile" else "server"
             backend_label = "GPU CUDA" if cuda_ok else "CPU"
@@ -5291,37 +5558,21 @@ def run_hardware_benchmark(
                     },
                 )
                 cache_dirty = True
-                ocr_table.add_row(
-                    model_label,
-                    backend_label,
-                    f"{avg_s * 1000.0:.1f}",
-                    _estimate_eta_str(f_1fps, avg_s),
-                    _estimate_eta_str(f_2fps, avg_s),
-                    _estimate_eta_str(f_est_15, avg_s),
-                    _estimate_eta_str(total_frames, avg_s),
-                )
-                ocr_rows += 1
+                _add_ocr_row(model_label, backend_label, avg_s)
             except Exception as exc:
-                ocr_table.add_row(name, f"error: {type(exc).__name__}", "-", "-", "-", "-", "-")
-                ocr_rows += 1
+                _add_ocr_empty_row(name, f"error: {type(exc).__name__}")
         elif name == "tesseract":
             if name in cached_results:
                 rec = cached_results[name]
                 avg_s = float(rec["avg_s"])
-                ocr_table.add_row(
+                _add_ocr_row(
                     str(rec.get("label", "tesseract")),
                     f"{rec.get('backend', 'CPU')} (cached)",
-                    f"{avg_s * 1000.0:.1f}",
-                    _estimate_eta_str(f_1fps, avg_s),
-                    _estimate_eta_str(f_2fps, avg_s),
-                    _estimate_eta_str(f_est_15, avg_s),
-                    _estimate_eta_str(total_frames, avg_s),
+                    avg_s,
                 )
-                ocr_rows += 1
                 continue
             if shutil.which("tesseract") is None:
-                ocr_table.add_row("tesseract", "not installed", "-", "-", "-", "-", "-")
-                ocr_rows += 1
+                _add_ocr_empty_row("tesseract", "not installed")
                 continue
             try:
                 t_lang = configure_tesseract()
@@ -5346,21 +5597,9 @@ def run_hardware_benchmark(
                     },
                 )
                 cache_dirty = True
-                ocr_table.add_row(
-                    model_label,
-                    "CPU",
-                    f"{avg_s * 1000.0:.1f}",
-                    _estimate_eta_str(f_1fps, avg_s),
-                    _estimate_eta_str(f_2fps, avg_s),
-                    _estimate_eta_str(f_est_15, avg_s),
-                    _estimate_eta_str(total_frames, avg_s),
-                )
-                ocr_rows += 1
+                _add_ocr_row(model_label, "CPU", avg_s)
             except Exception as exc:
-                ocr_table.add_row(
-                    "tesseract", f"error: {type(exc).__name__}", "-", "-", "-", "-", "-"
-                )
-                ocr_rows += 1
+                _add_ocr_empty_row("tesseract", f"error: {type(exc).__name__}")
 
     if ocr_rows:
         console.print(ocr_table)
@@ -5664,6 +5903,18 @@ def run_hardware_benchmark(
                             pass
 
         if "vlm" in requested:
+            vlm_rows: list[tuple[str, int]] = [
+                ("0.5 FPS", f_05fps),
+                ("1.0 FPS", f_1fps),
+                ("2.0 FPS", f_2fps),
+            ]
+            if static_profile is not None:
+                sp_kf = int(static_profile["keyframes"])
+                sp_non_static = int(static_profile["non_static_vlm_frames"])
+                vlm_rows.append((f"keyframes ({sp_kf:,})", sp_kf))
+                vlm_rows.append((f"non-static ({sp_non_static:,})", sp_non_static))
+            vlm_rows.append(("All frames", total_frames))
+
             if "vlm" in cached_results:
                 rec = cached_results["vlm"]
                 reused_s = float(rec["reused_s"])
@@ -5678,13 +5929,7 @@ def run_hardware_benchmark(
                 vlm_table.add_column("Frames", justify="right")
                 vlm_table.add_column(f"Reused conv ({reused_s * 1000.0:.0f} ms/fr)", justify="right")
                 vlm_table.add_column(f"Fresh conv ({fresh_s * 1000.0:.0f} ms/fr)", justify="right")
-                for label, cnt in (
-                    ("0.5 FPS", f_05fps),
-                    ("1.0 FPS", f_1fps),
-                    ("2.0 FPS", f_2fps),
-                    ("~15% non-static (est.)", f_est_15),
-                    ("All frames", total_frames),
-                ):
+                for label, cnt in vlm_rows:
                     vlm_table.add_row(
                         label,
                         f"{cnt:,}",
@@ -5692,10 +5937,11 @@ def run_hardware_benchmark(
                         _estimate_eta_str(cnt, fresh_s),
                     )
                 console.print(vlm_table)
-                console.print(
-                    "[dim]Note: 'keyframes' frame count depends on scene transitions in this video "
-                    "(cached per-machine profile).[/dim]"
-                )
+                if static_profile is None:
+                    console.print(
+                        "[dim]Note: Run --benchmark --benchmark-models \"vlm\" --scan-static "
+                        "for exact 'keyframes' and 'non-static' counts/ETAs.[/dim]"
+                    )
             else:
                 engine = None
                 owns_engine = False
@@ -5789,13 +6035,7 @@ def run_hardware_benchmark(
                     vlm_table.add_column("Frames", justify="right")
                     vlm_table.add_column(f"Reused conv ({reused_s * 1000.0:.0f} ms/fr)", justify="right")
                     vlm_table.add_column(f"Fresh conv ({fresh_s * 1000.0:.0f} ms/fr)", justify="right")
-                    for label, cnt in (
-                        ("0.5 FPS", f_05fps),
-                        ("1.0 FPS", f_1fps),
-                        ("2.0 FPS", f_2fps),
-                        ("~15% non-static (est.)", f_est_15),
-                        ("All frames", total_frames),
-                    ):
+                    for label, cnt in vlm_rows:
                         vlm_table.add_row(
                             label,
                             f"{cnt:,}",
@@ -5803,10 +6043,11 @@ def run_hardware_benchmark(
                             _estimate_eta_str(cnt, fresh_s),
                         )
                     console.print(vlm_table)
-                    console.print(
-                        "[dim]Note: 'keyframes' frame count depends on scene transitions in this video "
-                        "(not scanned during instant 3-frame benchmark).[/dim]"
-                    )
+                    if static_profile is None:
+                        console.print(
+                            "[dim]Note: Run --benchmark --benchmark-models \"vlm\" --scan-static "
+                            "for exact 'keyframes' and 'non-static' counts/ETAs.[/dim]"
+                        )
                 except Exception as exc:
                     console.print(
                         f"[yellow]VLM benchmark skipped:[/yellow] {type(exc).__name__}: {exc}"
@@ -6063,6 +6304,11 @@ def main(
         "--refresh-benchmark",
         help="Ignore cached per-machine hardware benchmark timings and re-measure from scratch.",
     ),
+    scan_static: bool = typer.Option(
+        False,
+        "--scan-static",
+        help="With --benchmark: run one decode-only pass (zero AI/OCR) to compute exact static, dirty-ROI, full-frame, and keyframe counts & ETAs for this video.",
+    ),
     redact_qr: bool = typer.Option(
         True,
         "--redact-qr/--no-redact-qr",
@@ -6098,6 +6344,9 @@ def main(
             use_gpu=use_gpu,
             llm_guard_model=llm_guard_model,
             refresh_benchmark=refresh_benchmark,
+            scan_static=scan_static,
+            scene_threshold=scene_threshold,
+            static_refresh_frames=static_refresh_frames,
         )
         return
 

@@ -648,6 +648,7 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
             "--benchmark",
             "--benchmark-models",
             "--refresh-benchmark",
+            "--scan-static",
         ):
             self.assertIn(flag, help_res.output)
 
@@ -945,6 +946,8 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
                 self.assertIn("OCR Model Benchmark", res2.output)
                 self.assertIn("Local Gemma 4 Text Guard Benchmark", res2.output)
                 self.assertIn("Local Gemma 4 Audio PII Benchmark", res2.output)
+                self.assertNotIn("~15%", res2.output)
+                self.assertIn("Optional 1-pass exact static-frame scan (--scan-static)", res2.output)
                 self.assertEqual(counts, counts_before)
 
                 # Run 3: --refresh-benchmark forces full re-measurement
@@ -964,6 +967,75 @@ class TestLocalVlmVerifyAndBenchmark(unittest.TestCase):
                 self.assertGreater(counts["ocr"], counts_before["ocr"])
                 self.assertEqual(counts["guard"], counts_before["guard"] + 1)
                 self.assertEqual(counts["audio"], counts_before["audio"] + 1)
+
+    def test_benchmark_scan_static_computes_exact_counts(self) -> None:
+        from typer.testing import CliRunner
+
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as td:
+            clip = pathlib.Path(td) / "scan_demo.mp4"
+            cache_file = pathlib.Path(td) / "hw_cache.json"
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(str(clip), fourcc, 10.0, (640, 360))
+            base = np.full((360, 640, 3), 240, dtype=np.uint8)
+            # Frame 0: base (full-frame OCR + keyframe)
+            vw.write(base)
+            # Frames 1..4: identical static frames
+            for _ in range(4):
+                vw.write(base)
+            # Frame 5: small high-contrast ROI patch (Dirty-ROI)
+            roi_f1 = base.copy()
+            cv2.rectangle(roi_f1, (40, 40), (96, 84), (10, 10, 200), -1)
+            vw.write(roi_f1)
+            # Frame 6: small shifted ROI patch (Dirty-ROI)
+            roi_f2 = base.copy()
+            cv2.rectangle(roi_f2, (48, 40), (104, 84), (10, 10, 200), -1)
+            vw.write(roi_f2)
+            # Frame 7: full scene change
+            dark = np.full((360, 640, 3), 25, dtype=np.uint8)
+            vw.write(dark)
+            # Frame 8: full scene change back to light
+            vw.write(base)
+            vw.release()
+
+            profile = rvp._scan_video_static_profile(
+                clip, scene_threshold=12.0, static_refresh_frames=120
+            )
+            self.assertEqual(profile["total_frames"], 9)
+            self.assertEqual(
+                profile["static_frames"] + profile["roi_frames"] + profile["full_ocr_frames"],
+                9,
+            )
+            self.assertGreaterEqual(profile["full_ocr_frames"], 3)
+            self.assertGreaterEqual(profile["roi_frames"], 1)
+            self.assertGreaterEqual(profile["static_frames"], 1)
+            self.assertGreaterEqual(profile["keyframes"], 2)
+            self.assertGreaterEqual(profile["non_static_vlm_frames"], 2)
+
+            with (
+                patch.dict(os.environ, {"VIDEO_PII_BENCHMARK_CACHE": str(cache_file)}),
+                patch.object(rvp, "probe_rapidocr_cuda", return_value=False),
+                patch.object(rvp, "_has_rapidocr_v3", return_value=True),
+                patch.object(rvp, "_build_rapidocr_v3", return_value=lambda _img: None),
+                patch.object(rvp, "_parse_rapidocr_output", return_value=[]),
+            ):
+                res = runner.invoke(
+                    rvp.app,
+                    [
+                        str(clip),
+                        "--benchmark",
+                        "--scan-static",
+                        "--benchmark-models",
+                        "v5-mobile",
+                    ],
+                    env={"COLUMNS": "160"},
+                )
+            self.assertEqual(res.exit_code, 0, res.output)
+            self.assertIn("Exact Static-Frame Profile:", res.output)
+            self.assertIn("Tile mode (exact)", res.output)
+            self.assertNotIn("~15%", res.output)
+            self.assertFalse((pathlib.Path(td) / "scan_demo_redacted.mp4").exists())
+            self.assertFalse((pathlib.Path(td) / "scan_demo_redaction_report.json").exists())
 
 
 class TestFiltergraphTimestampPrecision(unittest.TestCase):
