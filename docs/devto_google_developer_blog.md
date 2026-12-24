@@ -13,7 +13,7 @@ Uploading **raw, unredacted** recordings to an external redaction API creates an
 
 In this project, we keep every raw video pixel **100% local and offline** inside a single Python CLI (`redact_video_pii.py`), while using **Google Antigravity** (via a custom Agent Skill) to orchestrate the workflow and **Google Gemini** to reason over the privacy-safe JSON audit report and verify the redacted `.mp4` output.
 
-> **Series:** **Part 1** · [Part 2](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8) · [Part 3](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao) · [Part 4 — Zero-Egress Multimodal QA](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md)
+> **Series:** **Part 1** · [Part 2](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8) · [Part 3](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao) · [Part 4 — Zero-Egress Multimodal QA](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md) · [Part 5 — Scaling ADK Multi-Agent Pipelines](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md)
 
 ## Table of Contents
 

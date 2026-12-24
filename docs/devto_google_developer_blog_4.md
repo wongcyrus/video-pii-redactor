@@ -13,6 +13,7 @@ This is **Part 4** of our **Privacy-First Video PII Redaction** series:
 - [Part 2: Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8)
 - [Part 3: Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao)
 - **Part 4 (this post):** Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM
+- [Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md)
 
 ## Table of Contents
 
@@ -22,7 +23,7 @@ This is **Part 4** of our **Privacy-First Video PII Redaction** series:
 - [Pass 1 Upgrade: PP-OCRv5, 16 PII Categories & Real Before → After Sample](#pass1-upgrade)
 - [Hardening Static-Frame Reuse & 6.1× GPU NVDEC Speedup](#tile-roi-nvdec)
 - [Zero-Guesswork Google Antigravity Agent Skill](#zero-guesswork-skill)
-- [Zero-Mock Sample-Image & Sample-Audio E2E Tests (50/50)](#zero-mock-tests)
+- [Zero-Mock Sample-Image & Sample-Audio E2E Tests (63/63)](#zero-mock-tests)
 - [Real Production Runs & Honest Trade-Offs](#production-runs)
 - [Try It Yourself](#closing-cta)
 
@@ -47,7 +48,7 @@ What you actually need for independent local QA is a **different modality and mo
 Instead of juggling separate Whisper, BERT, and vision containers, we use **one local `2.3 GB` `gemma-4-E2B-it.litertlm` file** on **Google LiteRT-LM**, orchestrated uniformly across all three modalities through a single generalized **Google ADK** multimodal adapter (`_LiteRtMultimodalAdkRunner` subclassing `BaseLlm` + `LlmAgent` + `InMemoryRunner`):
 
 1. **Text Guard (`--llm-guard`, agent `pii_guard`):** `LL_GUIDANCE` constrained JSON with thinking disabled. Runs at **`83.0 ms / unique line`** on an NVIDIA RTX A5000 (`0` unparsed lines across `5,756` lines in our 5m 13s run) and can only *add* `LLM_PII` boxes—never un-redact.
-2. **Native Audio PII Redaction (`--redact-audio mute|bleep`, agent `audio_pii_guard`, `f26396f`):** Zero Whisper, zero intermediate transcript files. RMS voice-activity detection slices speech chunks and feeds raw `Content.AudioBytes` directly into Gemma 4 E2B via the ADK adapter at **`234–242 ms` per 3s chunk (`12.4×–12.8×` real-time)**. Binary-search boundary refinement isolates spoken PII spans for surgical FFmpeg `mute` or 1 kHz `bleep` filtering. Only timestamps and category labels are written to `audio_redaction` in the audit JSON.
+2. **Native Audio PII Redaction (`--redact-audio`, `--audio-redact-mode mute|bleep`, agent `audio_pii_guard`, `f26396f`):** Zero Whisper, zero intermediate transcript files. RMS voice-activity detection slices speech chunks and feeds raw `Content.AudioBytes` directly into Gemma 4 E2B via the ADK adapter at **`234–242 ms` per 3s chunk (`12.4×–12.8×` real-time)**. Binary-search boundary refinement isolates spoken PII spans for surgical FFmpeg `mute` or 1 kHz `bleep` filtering. Only timestamps and category labels are written to `audio_redaction` in the audit JSON.
 3. **Local Vision QA (`--vlm-verify` / `--vlm-verify-only`, agent `vlm_verifier`, `c90a749`, `964978b`, `de89c76`):** Feeds rendered frames via `Content.ImageBytes` through the same ADK adapter. Holding a **12-turn reusable `litert_lm.Conversation`** inside the adapter preserved the exact **`360 ms/frame`** GPU speed (vs. **`1,547 ms/frame`** fresh conv = **`4.3×` faster**), passing `17/17` keyframes in `13s` inference. Commit `de89c76` locked outputs to a strict `LL_GUIDANCE` JSON `enum` (initially 5 core categories, then expanded in `46a08b8` to all **13 always-on categories** plus optional `face` when `--redact-faces` is set) so the model cannot hallucinate bogus warnings like `"logo"` or `"url"`.
 
 Because all three modalities share the ADK runner and propagate active OpenTelemetry context, enabling `--trace` automatically emits scrubbed **`vlm.frame`**, **`audio.chunk`**, **`audio.refine`**, and **`llm_guard.batch`** parent spans nesting Google ADK's **`invoke_workflow` → `invoke_agent` → `generate_content gemma-4-E2B-it`** spans directly onto Perfetto swimlane **`tid=3` (`03 Gemma 4 / Google ADK`)** — with `PrivacyScrubSpanProcessor` stripping `inline_data`, `image_bytes`, `audio_bytes`, `base64`, `transcript`, `iVBOR`/`UklGR` payloads, and raw `bytes` (**0 leaks** verified live across `69` spans on `tid=3`!).
@@ -147,26 +148,30 @@ Next, commit `5d7f116` replaced `np.max(diff, axis=2)` with SIMD OpenCV `cv2.max
 
 ## Zero-Guesswork Google Antigravity Agent Skill <a name="zero-guesswork-skill"></a>
 
-We hardened `.agents/skills/video-pii-redactor/SKILL.md` across six commits (`964978b`, `ced7be0`, `78f2168`, `8e95eae`, `49f5c97`, `6726bc8`) so the agent never guesses hardware speeds or ETAs:
+We hardened `.agents/skills/video-pii-redactor/SKILL.md` across nine commits (`964978b`, `ced7be0`, `78f2168`, `8e95eae`, `49f5c97`, `6726bc8`, `fb522b9`, `56f8a92`, `e6da7a4`) so the agent never guesses hardware speeds, stalls mid-flow, or asks redundant setup questions:
 
-- **Per-machine hardware benchmark cache (`78f2168`):** Instant cached lookup (**`0` frames decoded**) for all Phase 1 models (`PP-OCRv5` server/mobile, Tesseract, `--llm-guard`, native audio) and `--refresh-benchmark` to re-measure.
-- **Optional GPU NVDEC `--scan-static` (`8e95eae`, `5d7f116`):** One-pass exact profiler before choosing sampling mode—for example, classifying `18,758` frames into `8,109 static | 9,692 dirty-ROI | 957 full | 97 keyframes`.
-- **Strict Benchmark-Before-Pick & Computed ETAs (`ced7be0`, `49f5c97`):** Every `ask_question` option displays a real **computed ETA** from benchmarked throughput—never a made-up estimate—and unavailable models are omitted automatically.
-- **Phase 2 Step 5a VLM Benchmark (`6726bc8`):** Runs `--benchmark --benchmark-models "vlm"` on `<name>_redacted.mp4` *before* asking the user to pick Local Gemma 4 Vision vs. Gemini `read_file`.
+- **Automatic Pre-Steps (`56f8a92`):** Immediately runs the cached per-machine hardware benchmark (**`0` frames decoded** on hit) and GPU NVDEC `--scan-static` (`4.3s` on our `1,407`-frame test clip) automatically before asking the user anything.
+- **1-Click Default Mode vs. Custom Mode (`e6da7a4`):** Offers a single recommended **Default Mode** click that runs Phase 1 + Phase 2 end-to-end with optimal benchmarked flags and computed ETAs, alongside **Custom Mode** for manual model/sampling overrides.
+- **Continuous Progression Rule (`fb522b9`):** Enforces uninterrupted step-by-step progression across Phase 1 and Phase 2 without dropping into idle waiting prompts.
+- **Strict Benchmark-Before-Pick & Step 4 VLM Pre-Step (`ced7be0`, `49f5c97`, `6726bc8`, `56f8a92`):** Every option displays a real **computed ETA**, unavailable models are omitted automatically, and Phase 2 runs **Step 4** (Automatic VLM Pre-Step: `--benchmark --benchmark-models "vlm"`) *before* **Step 5** (Custom Mode verifier selection: Local Gemma 4 Vision vs. Gemini `read_file`) and **Step 6** (standalone `--vlm-verify-only`).
 
-[![Flowchart of the Zero-Guesswork Two-Phase Google Antigravity Skill showing per-machine hardware cache (0 frames decoded), optional GPU NVDEC --scan-static exact profiler, Strict Benchmark-Before-Pick with computed ETAs, Phase 1 redaction pass, Step 5a instant VLM benchmark, Step 5b verifier selection, and Step 6 standalone --vlm-verify-only passing 112 of 112 keyframes.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/zero_guesswork_skill_flow_part4.png?v=1)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/zero_guesswork_skill_flow_part4.png?v=1)
-<figcaption>Figure 4: Two-phase Zero-Guesswork workflow in <code>.agents/skills/video-pii-redactor/SKILL.md</code> with computed ETAs on every prompt. (Click image for full resolution.)</figcaption>
+For the deep dive into the `adk_redactor/` live `adk web` streaming package and GPU systems engineering behind Default Mode, see **[Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md)**.
+
+[![Flowchart of the Zero-Guesswork Two-Phase Google Antigravity Skill showing Step 1 automatic pre-steps (--benchmark --scan-static), Step 2 1-Click Default Mode vs Custom Mode, Step 3 redaction pass, Step 4 automatic VLM pre-step benchmark, Step 5 Custom Mode verifier selection, and Step 6 standalone --vlm-verify-only.](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/zero_guesswork_skill_flow_part4.png?v=2)](https://raw.githubusercontent.com/wongcyrus/video-pii-redactor/main/docs/assets/zero_guesswork_skill_flow_part4.png?v=2)
+<figcaption>Figure 4: Two-phase Zero-Guesswork workflow in <code>.agents/skills/video-pii-redactor/SKILL.md</code> with automatic pre-steps and 1-click Default Mode. (Click image for full resolution.)</figcaption>
 
 ***
 
-## Zero-Mock Sample-Image & Sample-Audio E2E Tests (50/50) <a name="zero-mock-tests"></a>
+## Zero-Mock Sample-Image & Sample-Audio E2E Tests (63/63) <a name="zero-mock-tests"></a>
 
 Instead of mocking OCR or audio responses, our test suite runs the **real** `RapidOCR v5-mobile`, Presidio, `cv2.QRCodeDetector`, Haar cascade, **Google ADK** + `litert-lm` + `gemma-4-E2B-it` native audio, and FFmpeg pipeline end-to-end on synthetic fixtures (`100%` fake data):
 
 ```powershell
 .\.venv\Scripts\python.exe -W default -m unittest discover -s tests -v
-# Ran 50 tests in 18.029s — OK (0 skips, 0 repo warnings)
+# Ran 63 tests in 23.966s — OK (0 skips, 0 repo warnings)
 ```
+
+*(As covered in [Part 5](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md), the expanded suite also covers ADK multi-agent orchestration, `_ManagedRapidOcrPool` VRAM eviction, and two-stage deferred bulk `LlmPiiGuard` execution.)*
 
 Our test suite also includes `test_vlm_and_audio_use_adk_with_conv_reuse_and_scrubbed_traces`, confirming 12-turn conversation reuse across 14 frames (`2` conversations created/closed), real nested ADK `invoke_agent` / `generate_content` spans on Perfetto `tid=3`, and zero PNG (`iVBOR`), WAV (`UklGR`), `inline_data`, `image_bytes`, or `audio_bytes` leakage in either `.jsonl` or `.perfetto.json`.
 

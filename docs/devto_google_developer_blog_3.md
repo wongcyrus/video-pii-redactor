@@ -12,6 +12,7 @@ This is Part 3 of our **Privacy-First Video PII Redaction** series:
 - [Part 1: Privacy-First Video PII Redaction with Google Antigravity and Gemini](https://dev.to/gde/privacy-first-video-pii-redaction-with-google-antigravity-and-gemini-5fa3)
 - [Part 2: Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8)
 - [Part 4: Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md)
+- [Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md)
 
 Once Part 2 added text-aware static-frame reuse, hardened Presidio rules, and an in-process **Gemma 4 E2B** guard (`--llm-guard`) orchestrated by **Google ADK**, a single 23.45-second 1080p60 clip took **`6m 27s`** on an NVIDIA RTX A5000.
 

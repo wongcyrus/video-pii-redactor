@@ -285,4 +285,6 @@ Explore the full source code, copy [`llm_guard_prompt.example.txt`](https://gith
 
 **Also see [Part 4: Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_4.md):** One local 2.3 GB model serving text, native audio, and vision QA—plus the 333-µs FFmpeg bug it caught offline.
 
+**And [Part 5: Scaling Local Google ADK Multi-Agent Video Pipelines](https://github.com/wongcyrus/video-pii-redactor/blob/main/docs/devto_google_developer_blog_5.md):** Live `adk web` streaming, dynamic GPU VRAM eviction fixing a 98.4% WebGPU OOM crash, and two-stage deferred bulk batching killing a 33% GPU micro-batch stall.
+
 Thanks to the readers whose sharp questions drove every fix in this post!

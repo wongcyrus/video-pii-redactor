@@ -18,6 +18,7 @@ Built for educators, engineers, and developer advocates working with bilingual (
 > - [Part 2 — Hardening Video PII Redaction with Gemma 4, Google ADK, and LiteRT-LM](docs/devto_google_developer_blog_2.md) ([Dev.to](https://dev.to/gde/hardening-video-pii-redaction-with-gemma-4-google-adk-and-litert-lm-33f8))
 > - [Part 3 — Privacy-Safe Observability for Local AI with OpenTelemetry, Google ADK, and Perfetto](docs/devto_google_developer_blog_3.md) ([Dev.to](https://dev.to/gde/privacy-safe-observability-for-local-ai-with-opentelemetry-google-adk-and-perfetto-3ao))
 > - [Part 4 — Zero-Egress Multimodal Video PII Redaction with Gemma 4 E2B on LiteRT-LM](docs/devto_google_developer_blog_4.md)
+> - [Part 5 — Scaling Local Google ADK Multi-Agent Video Pipelines](docs/devto_google_developer_blog_5.md)
 
 ---
 
