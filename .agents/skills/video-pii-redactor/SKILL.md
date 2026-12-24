@@ -95,16 +95,17 @@ Before running redaction, verify and ensure every required dependency is install
 
 Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run data, and never ask for VLM verification sampling before `<name>_redacted.mp4` exists.
 
-> **Strict Benchmark-Before-Pick Rule:** Every selectable model offered in Phase 1 Step 2 and Phase 2 Step 5 MUST have succeeded in its automatic Pre-Step (**never offer failed or missing models**). Phase 1 Step 1 runs automatically with zero user prompt (skip only if the user already supplied exact CLI flags and asked to run immediately).
+> **Strict Benchmark-Before-Pick Rule:** Every selectable model offered in Phase 1 Step 2 / Step 2b and Phase 2 Step 5 MUST have succeeded in its automatic Pre-Step — in **both** Default Mode and Custom Mode, **never auto-select or offer failed or missing models**. Phase 1 Step 1 runs automatically with zero user prompt (skip only if the user already supplied exact CLI flags and asked to run immediately).
 
 > **Always Show Estimated Time on Every Question (Computed, Never Guessed):** Every `ask_question` option across both Phase 1 and Phase 2 MUST display a concrete estimated duration computed **strictly from measured benchmark timings or exact sampling/header math** (`frames × ms/frame`, `chunks × ms/chunk`, `batches × ms/batch`) — **never hardcoded guesses or invented ranges**:
-> - **Phase 1 Step 2 (Redaction Settings):** Show exact computed ETAs from Step 1's automatic `--benchmark --scan-static` Pre-Step (`Tile mode (exact)`, `1.0 FPS`, `2.0 FPS`, `All frames`, `--llm-guard` batch/line ETAs, `--redact-audio` speech ETAs, and overlapped `ADK ParallelAgent` ETA).
-> - **Phase 2 Step 5 & Step 6 (Verifier & VLM Sampling):** Show exact computed ETAs from Step 4's automatic `--benchmark --benchmark-models "vlm" --scan-static` Pre-Step (`keyframes (exact)`, `non-static (exact)`, `0.5 / 1.0 / 2.0 FPS`, `All frames`).
+> - **Phase 1 Step 2 (Default vs Custom Mode Picker):** Show the exact auto-selected Default Mode preset and its computed ETAs from Step 1 (`Tile mode (exact)`, `--llm-guard`, `--redact-audio` / overlapped `ADK ParallelAgent`) directly in the `Default Mode` option label.
+> - **Phase 1 Step 2b (Custom Mode Settings):** Show exact computed ETAs on every OCR model, sampling mode, `--llm-guard`, `--redact-audio`, and `--parallel-audio` option.
+> - **Phase 2 Step 5 & Step 6 (Custom Mode Verifier & VLM Sampling):** Show exact computed ETAs from Step 4 (`keyframes (exact)`, `non-static (exact)`, `0.5 / 1.0 / 2.0 FPS`, `All frames`).
 
 > **Continuous Progression Rule (NEVER Stop Between Steps):** Never end a turn with a text-only summary whenever another step or `ask_question` follows in the active workflow. Always chain every transition **in the exact same turn**:
-> - Phase 1 Step 1 (Automatic Pre-Step: `--benchmark --scan-static`) finishes -> present benchmark summary AND **immediately call `ask_question` for Step 2** in the same turn.
-> - Phase 1 Step 3 (Run Redaction) finishes -> summarize Phase 1 outputs, **immediately run Phase 2 Step 4** (Automatic VLM Pre-Step: `--benchmark --benchmark-models "vlm" --scan-static`), AND **immediately call `ask_question` for Step 5** (verifier picker) in the same turn.
-> - Phase 2 Step 5 returns `Local Gemma 4 Vision` or `Both` -> **immediately call `ask_question` for Step 6** (VLM sampling mode — no `--scan-static` question needed!) in the same turn.
+> - Step 1 (Automatic Pre-Step: `--benchmark --scan-static`) finishes -> present summary AND **immediately call `ask_question` for Step 2 (Default vs Custom Mode)** in the same turn.
+> - Step 2 returns **Default Mode** -> skip Step 2b and **immediately run Step 3** in the same turn; when Step 3 finishes, **immediately run Step 4** (Automatic VLM Pre-Step) and **automatically run Step 6 (`--vlm-verify-only --vlm-verify-mode keyframes`)** without any further prompts (if `vlm` succeeded in Step 4).
+> - Step 2 returns **Custom Mode** -> **immediately call `ask_question` for Step 2b** in the same turn; when Step 3 finishes, **immediately run Step 4** and **immediately call `ask_question` for Step 5** in the same turn; if Step 5 returns `Local Gemma 4 Vision` or `Both`, **immediately call `ask_question` for Step 6** in the same turn.
 > - Only end a turn without `ask_question` when: (a) a background run was just started and you are handing the live `adk web` link while waiting for completion, (b) the user chose `Done (Automated Only)` in Step 5, or (c) final verification and any requested refinement in Step 6/Step 7 has completed.
 
 ### Phase 1 — Automatic Pre-Step & Redaction (on `<input_video.mp4>`)
@@ -117,37 +118,51 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - Uses the **per-machine hardware benchmark cache** (`< 0.2s` lookup on hit, zero PII or video paths stored; 3-frame / 3-chunk seek on miss across all 5 Phase 1 models: `v5-mobile`, `v5-server`, `tesseract`, `llm-guard`, `audio`, plus the `parallel` OCR || Audio probe, gracefully skipping any optional model not installed; GPU worker sweeps capped at **`<= 75%` VRAM**, `ocr_sweep_version = 3`; pass `--refresh-benchmark` to re-measure).
    - Runs **one decode-only GPU NVDEC (or SIMD CPU) static/motion pass** (`zero OCR/AI`) to compute exact `static` / `dirty-ROI` (with avg area %) / `full-frame OCR` counts and **`Tile mode (exact)`** ETAs.
    - Does not create or modify `<name>_redacted.mp4` or `<name>_redaction_report.json`.
-   - Present the measured OCR table (`Opt. Workers`, `Eff. ms/frame`, `Tile mode (exact)`, `1.0 FPS`, `2.0 FPS`, `All frames`), Gemma 4 Text Guard table (`init time`, `ms/batch`, `ms/unique line`, `50 / 150 / 500 / 1,000` unique-line ETAs), Gemma 4 Audio PII table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, `100% continuous speech` ETAs), **`Co-Resident VRAM Budget (OCR + --llm-guard)`**, and **`Parallel Execution (ADK ParallelAgent: OCR || Gemma 4 Audio)`** result (`SUPPORTED` + measured `seq -> par` speedup factor, or `NOT RECOMMENDED — using sequential`). Immediately call `ask_question` for Step 2 in the same turn.
+   - Present the measured OCR table (`Opt. Workers`, `Eff. ms/frame`, `Tile mode (exact)`, `1.0 FPS`, `2.0 FPS`, `All frames`), Gemma 4 Text Guard table (`init time`, `ms/batch`, `ms/unique line`, `50 / 150 / 500 / 1,000` unique-line ETAs), Gemma 4 Audio PII table (`init time`, `ms / 3s chunk`, real-time speed factor, `~70% speech est.`, `100% continuous speech` ETAs), **`Co-Resident VRAM Budget (OCR + --llm-guard)`**, and **`Parallel Execution (ADK ParallelAgent: OCR || Gemma 4 Audio)`** result (`SUPPORTED` + measured `seq -> par` speedup factor, or `NOT RECOMMENDED — using sequential`). Immediately call `ask_question` for Step 2 (Default vs Custom Mode) in the same turn.
 
-2. **Ask User to Pick Execution Interface, OCR Model, Sampling & Redaction Flags** (**No-Benchmark-No-Pick Rule**):
-   Use `ask_question` to confirm:
-   - **Execution Interface:**
-     - **Run in CLI terminal** *(standard headless execution with Rich progress banners)*
-     - **Run in Google ADK Web UI (`adk web`)** *(live browser streaming of every frame batch, audio chunk, FFmpeg milestone, and VLM frame at `http://127.0.0.1:8000`)*
-   - **OCR Model:** Offer **ONLY** the OCR models that succeeded in Step 1's automatic Pre-Step, each labeled with its benchmarked **`optimal_workers`** (`--workers N`, auto-used by `--workers 0`), real multi-worker **`Eff. ms/frame`**, and exact ETAs (`Tile mode (exact)`, `1.0 FPS`, `2.0 FPS`, `All frames`). Do **NOT** list failed or missing OCR models as selectable choices.
-   - **OCR Sampling:** `--no-sample` *(all non-static frames, recommended — show `Tile mode (exact)` ETA)* vs `--sample --sample-fps <rate>` *(faster keyframe sampling; risks brief leaks during rapid transitions)*.
-   - **Redaction Flags (multi-select):**
-     - `--llm-guard`: Offer **ONLY** if `llm-guard` succeeded in Step 1 (include its measured init time, `ms/batch`, `ms/unique line`, and unique-line ETAs; adds `LLM_PII` boxes, never removes detections; optional `--llm-guard-model` and `--llm-guard-prompt`). Runs as a **two-stage deferred bulk pass**: **Stage 1a** runs OCR + Presidio non-stop at full GPU worker speed (no per-frame LLM stalls, no OCR/Gemma VRAM overlap), closes the GPU OCR pool (releasing 100% of OCR VRAM), and **Stage 1b** loads Gemma 4 Text Guard lazily to scan all deduplicated unique OCR lines in packed 16-line batches (streaming live `llm_guard` batch events in `adk web`). **If `llm-guard` failed or was missing in Step 1, omit `--llm-guard` from Step 2's options.**
-     - `--redact-audio` (`--audio-redact-mode mute|bleep`): Offer **ONLY** if `audio` succeeded in Step 1 (include its measured init time, `ms / 3s chunk`, real-time factor, and speech ETAs; surgically mutes or 1 kHz-bleeps spoken PII using LiteRT-LM + Gemma 4 E2B native audio). **If `audio` failed or was missing in Step 1, omit `--redact-audio` from Step 2's options.**
-     - `--parallel-audio` / `--no-parallel-audio`: **Benchmark-Driven Parallel Recommendations** (carry **both** Step 1 parallel findings into Step 2):
-       - **Intra-stage (`--workers`):** `--workers 0` automatically applies the full `OCR only` GPU worker budget (since deferred `--llm-guard` loads strictly after OCR closes, freeing 100% of OCR VRAM; co-resident budgets remain reported by `--benchmark` for preloaded usage), dynamically calibrates GPU OCR sessions at startup (**`<= 80%` VRAM ceiling**), and evicts excess GPU ONNX sessions mid-run if live VRAM crosses **`88%`** (emitting live `vram_scale` events in `adk web`). Display each OCR model's cached `optimal_workers` and real multi-worker ETA.
-       - **Cross-stage (`--parallel-audio`):** When Step 1's `parallel` probe reported **`SUPPORTED`**, proactively **recommend `--parallel-audio` alongside `--redact-audio`** right in Step 2's choice label, citing the measured `seq -> par` speedup factor (via ADK `ParallelAgent`: OCR || Gemma 4 Audio) and showing the overlapped combined ETA (`max(video_eta, audio_eta)` instead of `video_eta + audio_eta`). When Step 1's `parallel` probe reported **`NOT RECOMMENDED`** (or failed / was skipped), default to sequential (`--no-parallel-audio`) and do **not** recommend parallel overlap.
-     - `--self-heal` (`--self-heal-max-iters`, default `2`): Opt-in ADK `LoopAgent` that runs targeted `2.0×` high-sensitivity re-OCR + adjacent-frame check on flagged VLM frames, patches `_redaction_report.json`, fast re-renders via `--segments-json`, and re-verifies only those frames.
-     - `--no-person`: Disable English spaCy `PERSON` NER to cut UI/prose false positives.
-     - `--cq 26`: Smaller output video under the 100 MB Gemini `read_file` limit (default `20`).
-     - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
-     - `--custom-terms`: Comma-separated PII blocklist or path to a `.txt` file (names/usernames only — never module or institution names).
-     - `--static-mode`: Static-frame strategy when `--no-sample` is active: `tile` (default — `960×540` BGR max-channel `8×6` tile-grid diff + Dirty-ROI partial OCR + retroactive static-run backfill + 1-frame motion gap bridging), `legacy` (`320×180` gray), or `off` (OCR every frame, zero static skipping).
-     - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
-     - `--redact-faces`: Optional — detect and redact human faces using OpenCV Haar cascade (OFF by default).
-     - `--no-redact-qr`: Disable OpenCV QR code redaction (QR redaction is **ON by default**).
-     - `--mute-audio`: Optional — strip the entire audio track (`-an`) via FFmpeg (takes precedence over `--redact-audio`).
-     - `--preview-frames`: Save annotated debug PNGs to `./debug_redactions/`.
+2. **Ask User: Default Mode (One-Click Autopilot) vs Custom Mode** *(First user question — ONLY question in Default Mode)*:
+   Use `ask_question` with two clear options:
+   - **`(Recommended) Default Mode — Auto-run Phase 1 & Phase 2 with recommended settings (zero more prompts)`**:
+     - Auto-selects strictly from models that succeeded in Step 1:
+       - **Execution Interface:** **Google ADK Web UI (`adk web`)** *(auto-launched one-click live session link)*
+       - **OCR Model:** **Fastest succeeded unified CJK+EN `PP-OCRv5` model** (`PP-OCRv5 mobile` when GPU/CPU succeeded; `PP-OCRv5 server` if `mobile` unavailable; `tesseract` only if RapidOCR unavailable) with `--workers 0` *(auto `Opt. Workers` + dynamic `<= 80%` VRAM ceiling)*
+       - **Sampling:** `--no-sample --static-mode tile`
+       - **Redaction Flags:** `--llm-guard` *(if `llm-guard` succeeded in Step 1)*, `--redact-audio` *(if `audio` succeeded in Step 1)*, plus `--parallel-audio` *(if `parallel` probe reported `SUPPORTED`, else `--no-parallel-audio`)*
+       - **Phase 2 Verification:** Automatic offline **Local Gemma 4 Vision (`--vlm-verify-only --vlm-verify-mode keyframes`)** if `vlm` succeeds in Step 4 *(otherwise skips visual QA cleanly)*
+     - Embed the concrete auto-selected preset and exact Step 1 computed ETAs (`Tile mode (exact)`, `--llm-guard`, `--redact-audio` / overlapped `ADK ParallelAgent`) right inside this choice label.
+     - If selected: **skip Step 2b and immediately run Step 3 in the same turn.**
+   - **`Custom Mode — Pick execution interface, OCR model, sampling, flags & verifier step by step`**:
+     - If selected: **immediately call `ask_question` for Step 2b in the same turn.**
 
-   Keep these defaults unless the user asks to change them: `--gpu` (auto CUDA/NVENC with CPU fallback; `--no-gpu` forces CPU), `--workers 0` (auto-tune), and `--resume` (automatic checkpoint resume). For `--llm-guard-prompt`, copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists following the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol).
+2b. **Ask User to Pick Custom Redaction Settings** *(Custom Mode ONLY — skipped in Default Mode; **No-Benchmark-No-Pick Rule**)*:
+    Use `ask_question` to confirm:
+    - **Execution Interface:**
+      - **Run in CLI terminal** *(standard headless execution with Rich progress banners)*
+      - **Run in Google ADK Web UI (`adk web`)** *(live browser streaming of every frame batch, audio chunk, FFmpeg milestone, and VLM frame at `http://127.0.0.1:8000`)*
+    - **OCR Model:** Offer **ONLY** the OCR models that succeeded in Step 1's automatic Pre-Step, each labeled with its benchmarked **`optimal_workers`** (`--workers N`, auto-used by `--workers 0`), real multi-worker **`Eff. ms/frame`**, and exact ETAs (`Tile mode (exact)`, `1.0 FPS`, `2.0 FPS`, `All frames`). Do **NOT** list failed or missing OCR models as selectable choices.
+    - **OCR Sampling:** `--no-sample` *(all non-static frames, recommended — show `Tile mode (exact)` ETA)* vs `--sample --sample-fps <rate>` *(faster keyframe sampling; risks brief leaks during rapid transitions)*.
+    - **Redaction Flags (multi-select):**
+      - `--llm-guard`: Offer **ONLY** if `llm-guard` succeeded in Step 1 (include its measured init time, `ms/batch`, `ms/unique line`, and unique-line ETAs; adds `LLM_PII` boxes, never removes detections; optional `--llm-guard-model` and `--llm-guard-prompt`). Runs as a **two-stage deferred bulk pass**: **Stage 1a** runs OCR + Presidio non-stop at full GPU worker speed (no per-frame LLM stalls, no OCR/Gemma VRAM overlap), closes the GPU OCR pool (releasing 100% of OCR VRAM), and **Stage 1b** loads Gemma 4 Text Guard lazily to scan all deduplicated unique OCR lines in packed 16-line batches (streaming live `llm_guard` batch events in `adk web`). **If `llm-guard` failed or was missing in Step 1, omit `--llm-guard` from Step 2b's options.**
+      - `--redact-audio` (`--audio-redact-mode mute|bleep`): Offer **ONLY** if `audio` succeeded in Step 1 (include its measured init time, `ms / 3s chunk`, real-time factor, and speech ETAs; surgically mutes or 1 kHz-bleeps spoken PII using LiteRT-LM + Gemma 4 E2B native audio). **If `audio` failed or was missing in Step 1, omit `--redact-audio` from Step 2b's options.**
+      - `--parallel-audio` / `--no-parallel-audio`: **Benchmark-Driven Parallel Recommendations** (carry **both** Step 1 parallel findings into Step 2b):
+        - **Intra-stage (`--workers`):** `--workers 0` automatically applies the full `OCR only` GPU worker budget (since deferred `--llm-guard` loads strictly after OCR closes, freeing 100% of OCR VRAM; co-resident budgets remain reported by `--benchmark` for preloaded usage), dynamically calibrates GPU OCR sessions at startup (**`<= 80%` VRAM ceiling**), and evicts excess GPU ONNX sessions mid-run if live VRAM crosses **`88%`** (emitting live `vram_scale` events in `adk web`). Display each OCR model's cached `optimal_workers` and real multi-worker ETA.
+        - **Cross-stage (`--parallel-audio`):** When Step 1's `parallel` probe reported **`SUPPORTED`**, proactively **recommend `--parallel-audio` alongside `--redact-audio`** right in Step 2b's choice label, citing the measured `seq -> par` speedup factor (via ADK `ParallelAgent`: OCR || Gemma 4 Audio) and showing the overlapped combined ETA (`max(video_eta, audio_eta)` instead of `video_eta + audio_eta`). When Step 1's `parallel` probe reported **`NOT RECOMMENDED`** (or failed / was skipped), default to sequential (`--no-parallel-audio`) and do **not** recommend parallel overlap.
+      - `--self-heal` (`--self-heal-max-iters`, default `2`): Opt-in ADK `LoopAgent` that runs targeted `2.0×` high-sensitivity re-OCR + adjacent-frame check on flagged VLM frames, patches `_redaction_report.json`, fast re-renders via `--segments-json`, and re-verifies only those frames.
+      - `--no-person`: Disable English spaCy `PERSON` NER to cut UI/prose false positives.
+      - `--cq 26`: Smaller output video under the 100 MB Gemini `read_file` limit (default `20`).
+      - `--trace`: Export privacy-safe OpenTelemetry JSONL + Google Perfetto `.perfetto.json` for `ui.perfetto.dev` (`--trace-format jsonl|perfetto|both`, default `both`; optional `--trace-output`).
+      - `--custom-terms`: Comma-separated PII blocklist or path to a `.txt` file (names/usernames only — never module or institution names).
+      - `--static-mode`: Static-frame strategy when `--no-sample` is active: `tile` (default — `960×540` BGR max-channel `8×6` tile-grid diff + Dirty-ROI partial OCR + retroactive static-run backfill + 1-frame motion gap bridging), `legacy` (`320×180` gray), or `off` (OCR every frame, zero static skipping).
+      - `--static-refresh-frames`: Force a fresh full-frame OCR after `N` consecutive static-reused frames (default `120` = 2s at 60 fps; `0` disables).
+      - `--redact-faces`: Optional — detect and redact human faces using OpenCV Haar cascade (OFF by default).
+      - `--no-redact-qr`: Disable OpenCV QR code redaction (QR redaction is **ON by default**).
+      - `--mute-audio`: Optional — strip the entire audio track (`-an`) via FFmpeg (takes precedence over `--redact-audio`).
+      - `--preview-frames`: Save annotated debug PNGs to `./debug_redactions/`.
+
+    Keep these defaults unless the user asks to change them: `--gpu` (auto CUDA/NVENC with CPU fallback; `--no-gpu` forces CPU), `--workers 0` (auto-tune), and `--resume` (automatic checkpoint resume). For `--llm-guard-prompt`, copy `llm_guard_prompt.example.txt`, edit only the "Report…" and "Do NOT report…" lists following the Strict PII Scope above, and never add output-format instructions (the CLI appends a fixed protocol).
 
 3. **Run Redaction**:
-   - **If the user chose `Run in Google ADK Web UI (adk web)`** (or asked to watch live in the browser) — **NEVER ask the user to copy-paste or manually run a command in `adk web`!** Always launch it programmatically:
+   - **If `Run in Google ADK Web UI (adk web)`** *(default in Default Mode, or chosen in Step 2b)* — **NEVER ask the user to copy-paste or manually run a command in `adk web`!** Always launch it programmatically:
      1. Check if port `8000` is already listening; if not, start `.\.venv\Scripts\adk.exe web --port 8000` in the background (`IsDaemon: true`).
      2. Create a live ADK session via `POST http://127.0.0.1:8000/apps/adk_redactor/users/user/sessions` (using `userId="user"` so it appears directly in the ADK Web UI) and immediately trigger the run via `POST http://127.0.0.1:8000/run_sse` in a background task with:
         ```json
@@ -157,7 +172,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
           "sessionId": "<session_id>",
           "newMessage": {
             "role": "user",
-            "parts": [{"text": "<video_path_and_step2_flags>"}]
+            "parts": [{"text": "<video_path_and_selected_flags>"}]
           }
         }
         ```
@@ -176,7 +191,7 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - If `--redact-audio` was used, report the `audio_redaction` block (`model`, `runtime`, `mode`, `chunks_checked`, `total_audio_sec`, and `flagged_segments` timestamps + categories — zero raw spoken transcript text).
    - If `--trace` was enabled, **always give the user the clickable [`https://ui.perfetto.dev`](https://ui.perfetto.dev) link** alongside the generated `<output_stem>_redaction_trace.perfetto.json` path (100% client-side drag-and-drop, zero upload).
    - If `--preview-frames` was enabled, check `./debug_redactions/` for annotated debug PNGs.
-   Immediately run Phase 2 Step 4 and call Step 5 `ask_question` in the same turn.
+   Immediately run Phase 2 Step 4; in Default Mode auto-run Step 6 (`keyframes`) if `vlm` succeeds with zero prompts, and in Custom Mode immediately call Step 5 `ask_question` in the same turn.
 
 ### Phase 2 — Post-Redaction Verification & Refinement *(ONLY after `<name>_redacted.mp4` exists)*
 
@@ -187,9 +202,9 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    ```
    - Computes exact `keyframes (exact)`, `non-static (exact)`, `0.5 / 1.0 / 2.0 FPS`, and `All frames` counts & ETAs (`Reused conv` vs `Fresh conv`) in one shot (uses per-machine hardware cache for VLM timing + 1 decode-only static pass).
    - If `vlm` fails or is unavailable, note the reason — **do NOT offer `Local Gemma 4 Vision` or `Both` in Step 5** (honoring the Strict Benchmark-Before-Pick Rule).
-   - Immediately call `ask_question` for Step 5 in the same turn.
+   - In **Default Mode**, skip Step 5 and immediately auto-run Step 6 (`--vlm-verify-only --vlm-verify-mode keyframes`) if `vlm` succeeded (or report Phase 1 complete if `vlm` is unavailable). In **Custom Mode**, immediately call `ask_question` for Step 5 in the same turn.
 
-5. **Ask User to Pick Post-Redaction Verifier**:
+5. **Ask User to Pick Post-Redaction Verifier** *(Custom Mode ONLY — skipped in Default Mode)*:
    Use `ask_question` to choose — embedding the exact computed Local Gemma 4 Vision ETAs from Step 4 (`keyframes (N): Xs | non-static (M): Ys | 0.5/1.0/2.0 FPS | All frames`) directly inside the `Local Gemma 4 Vision` and `Both` choice labels whenever Step 4 succeeded:
    - **Local Gemma 4 Vision** *(100% offline, zero video egress — include exact computed ETAs from Step 4; omit if Step 4 failed/unavailable)*
    - **Cloud Gemini `read_file`** *(direct full-video multimodal QA)*
@@ -197,8 +212,8 @@ Always follow this **Two-Phase Fresh-Start Workflow**: never assume prior run da
    - **Done (Automated Only)** *(skip visual QA)*
    If **Local Gemma 4 Vision** or **Both** is selected, immediately call Step 6 `ask_question` in the same turn (never stop with a text-only summary).
 
-6. **Run Local Gemma 4 Vision Verification** *(if **Local Gemma 4 Vision** or **Both**)*:
-   - No `--scan-static` question is needed since Step 4 already computed exact counts and ETAs. Directly call one `ask_question` to pick the **VLM sampling mode** (showing each option's exact Step 4 ETA):
+6. **Run Local Gemma 4 Vision Verification** *(Default Mode autopilot, or Custom Mode if **Local Gemma 4 Vision** or **Both**)*:
+   - In **Default Mode**, run `--vlm-verify-only --vlm-verify-mode keyframes` directly with zero prompt. In **Custom Mode**, call one `ask_question` to pick the **VLM sampling mode** (showing each option's exact Step 4 ETA) and then run `--vlm-verify-only`:
      - `keyframes` *(fastest — exact keyframe count & ETA from Step 4)*
      - `sample` *(`--vlm-verify-fps 0.5 / 1.0 / 2.0` — exact ETA from Step 4)*
      - `non-static` *(all changed frames — exact count & ETA from Step 4)*
