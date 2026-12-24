@@ -207,6 +207,7 @@ def _perfetto_lane_and_cat(name: str) -> tuple[int, str]:
         "preflight.init",
         "frames.process",
         "intervals.merge",
+        "output.verify",
         "audit_report.write",
     ):
         return 1, "pipeline"
@@ -525,6 +526,18 @@ class VideoMetadata(BaseModel):
     sampled_frames: int
 
 
+class PostRenderVerification(BaseModel):
+    """Privacy-safe summary of local post-render OCR + Presidio leak check."""
+
+    passed: bool
+    frames_checked: int = Field(ge=0)
+    total_frames: int = Field(ge=0)
+    remaining_pii_segments: int = Field(ge=0)
+    remaining_entity_summary: dict[str, int] = Field(default_factory=dict)
+    url_only_detections: int = Field(default=0, ge=0)
+    segments: list[RedactionSegment] = Field(default_factory=list)
+
+
 class AuditReport(BaseModel):
     """Privacy-safe JSON audit log (never contains raw PII strings)."""
 
@@ -540,6 +553,7 @@ class AuditReport(BaseModel):
     total_redaction_segments: int
     segments: list[RedactionSegment]
     llm_guard: Optional[dict[str, object]] = None
+    post_render_verification: Optional[PostRenderVerification] = None
 
 
 # ---------------------------------------------------------------------------
@@ -3111,6 +3125,86 @@ def render_redacted_video(
         script_path.unlink(missing_ok=True)
 
 
+def verify_rendered_video(
+    video_path: Path,
+    analyzer: AnalyzerEngine,
+    entities: list[str],
+    ocr_lang: str,
+    padding_px: int,
+    min_score: float,
+    sample_fps: float,
+    scene_threshold: float,
+    no_sample: bool,
+    workers: int,
+    ocr_scale: float = 1.0,
+    ocr_engine: OcrEngine = OcrEngine.RAPIDOCR,
+    use_cuda: bool = False,
+    static_refresh_frames: int = 120,
+    tracer: Optional[object] = None,
+) -> PostRenderVerification:
+    """
+    Run a second local OCR + Presidio leak check on the rendered output video.
+    Pure URL-only detections are counted separately and do not fail the gate;
+    any surviving non-URL PII segment sets passed=False.
+    """
+    active_tracer = tracer if tracer is not None else _NOOP_TRACER
+    with active_tracer.start_as_current_span("output.verify") as verify_span:
+        raw_segments, _, verify_meta = process_video_frames_parallel(
+            video_path=video_path,
+            analyzer=analyzer,
+            entities=entities,
+            ocr_lang=ocr_lang,
+            padding_px=padding_px,
+            min_score=min_score,
+            sample_fps=sample_fps,
+            scene_threshold=scene_threshold,
+            no_sample=no_sample,
+            workers=workers,
+            preview_frames=False,
+            preview_dir=Path("./debug_redactions"),
+            checkpoint_path=None,
+            resume=False,
+            ocr_scale=ocr_scale,
+            ocr_engine=ocr_engine,
+            use_cuda=use_cuda,
+            llm_guard=None,
+            tracer=active_tracer,
+            static_refresh_frames=static_refresh_frames,
+        )
+        non_url_raw: list[RedactionSegment] = []
+        remaining_entity_summary: dict[str, int] = {}
+        url_only_detections = 0
+        for seg in raw_segments:
+            non_url_types = [t for t in seg.entity_types if t != "URL"]
+            if not non_url_types:
+                url_only_detections += 1
+                continue
+            non_url_raw.append(seg)
+            for ent in non_url_types:
+                remaining_entity_summary[ent] = remaining_entity_summary.get(ent, 0) + 1
+
+        min_duration_sec = (2.5 / max(verify_meta.fps, 1.0)) if no_sample else 0.0
+        remaining_segments = (
+            merge_redaction_intervals(non_url_raw, min_duration_sec=min_duration_sec)
+            if non_url_raw
+            else []
+        )
+        passed = len(remaining_segments) == 0
+        verify_span.set_attribute("passed", passed)
+        verify_span.set_attribute("frames_checked", verify_meta.sampled_frames)
+        verify_span.set_attribute("remaining_pii_segments", len(remaining_segments))
+        verify_span.set_attribute("url_only_detections", url_only_detections)
+        return PostRenderVerification(
+            passed=passed,
+            frames_checked=verify_meta.sampled_frames,
+            total_frames=verify_meta.total_frames,
+            remaining_pii_segments=len(remaining_segments),
+            remaining_entity_summary=dict(sorted(remaining_entity_summary.items())),
+            url_only_detections=url_only_detections,
+            segments=remaining_segments,
+        )
+
+
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
@@ -3285,6 +3379,11 @@ def main(
         "--trace-format",
         case_sensitive=False,
         help="Trace output format: 'jsonl', 'perfetto' (ui.perfetto.dev), or 'both'.",
+    ),
+    verify_output: bool = typer.Option(
+        False,
+        "--verify-output",
+        help="Run a second local OCR + Presidio leak check on the rendered output video; records post_render_verification in the audit report and exits with code 2 if non-URL PII remains.",
     ),
 ) -> None:
     """Detect and redact PII in an .mp4 screen capture 100% locally offline."""
@@ -3534,6 +3633,53 @@ def main(
                 output_bytes = output_video.stat().st_size if output_video.exists() else 0
                 render_span.set_attribute("output_bytes", output_bytes)
 
+            # 5b. Optional local post-render leak check (--verify-output)
+            post_verification: Optional[PostRenderVerification] = None
+            if verify_output:
+                if analyzer is None:
+                    if ocr_engine == OcrEngine.TESSERACT:
+                        verify_ocr_lang = configure_tesseract()
+                        verify_cuda = False
+                    else:
+                        verify_ocr_lang = "ch+en"
+                        verify_cuda = probe_rapidocr_cuda() if use_gpu else False
+                    verify_ocr_scale = (
+                        ocr_scale
+                        if ocr_scale is not None
+                        else (1.0 if ocr_engine == OcrEngine.RAPIDOCR else 2.0)
+                    )
+                    verify_terms = load_custom_terms(custom_terms)
+                    analyzer, target_entities = build_analyzer(
+                        custom_terms=verify_terms,
+                        redact_module_codes=redact_module_codes,
+                        include_person=not no_person,
+                    )
+                else:
+                    verify_ocr_lang = ocr_lang
+                    verify_cuda = rapidocr_cuda
+                    verify_ocr_scale = effective_ocr_scale
+
+                console.print(
+                    "[bold]Running post-render local leak check (--verify-output)...[/bold]"
+                )
+                post_verification = verify_rendered_video(
+                    video_path=output_video,
+                    analyzer=analyzer,
+                    entities=target_entities,
+                    ocr_lang=verify_ocr_lang,
+                    padding_px=padding,
+                    min_score=min_score,
+                    sample_fps=sample_fps,
+                    scene_threshold=scene_threshold,
+                    no_sample=no_sample,
+                    workers=workers,
+                    ocr_scale=verify_ocr_scale,
+                    ocr_engine=ocr_engine,
+                    use_cuda=verify_cuda,
+                    static_refresh_frames=static_refresh_frames,
+                    tracer=tracer,
+                )
+
             # 6. Write privacy-safe JSON audit report
             with tracer.start_as_current_span("audit_report.write") as report_span:
                 report = AuditReport(
@@ -3549,6 +3695,7 @@ def main(
                     total_redaction_segments=len(merged_segments),
                     segments=merged_segments,
                     llm_guard=guard.summary() if guard is not None else preserved_llm_guard,
+                    post_render_verification=post_verification,
                 )
                 report_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
                 report_span.set_attribute("output_file", report_path.name)
@@ -3565,6 +3712,19 @@ def main(
                 console.print(f"  OTel Trace (Perfetto): {active_perfetto_path}")
             if preview_frames:
                 console.print(f"  Debug Previews: {preview_dir.resolve()}")
+            if post_verification is not None:
+                if post_verification.passed:
+                    console.print(
+                        "[bold green]Post-render local verification PASSED:[/bold green] "
+                        "0 remaining non-URL PII segments — safe for optional multimodal QA."
+                    )
+                else:
+                    console.print(
+                        "[bold red]Post-render local verification FAILED:[/bold red] "
+                        f"{post_verification.remaining_pii_segments} remaining non-URL PII segment(s) found; "
+                        f"inspect {report_path} and do NOT upload until resolved."
+                    )
+                    raise typer.Exit(code=2)
 
 
 if __name__ == "__main__":

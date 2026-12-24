@@ -186,6 +186,7 @@ python redact_video_pii.py <input_video.mp4> [OPTIONS]
 | `--trace-output` | `<output_stem>_redaction_trace.{jsonl,perfetto.json}` | Optional path for the trace file (derives sibling `.jsonl`/`.perfetto.json` when `--trace-format both`; implies `--trace`). |
 | `--trace-format` | `both` | Trace output format: `jsonl`, `perfetto` (`ui.perfetto.dev`), or `both`. |
 | `--segments-json` | `None` | Skip OCR/Presidio entirely and render directly from a masking JSON file (either a full report dict with `"segments"` or a JSON list of segment objects). |
+| `--verify-output` | `false` | Run a second local OCR + Presidio leak check on the rendered output video; writes `post_render_verification` (zero raw PII text) to the audit report and exits with code `2` if non-URL PII remains. Works after both normal redaction and `--segments-json`. |
 
 ### Practical PowerShell Examples
 
@@ -224,11 +225,12 @@ python redact_video_pii.py .\lecture_recording.mp4 --ocr-engine tesseract
 python redact_video_pii.py .\lecture_recording.mp4 --sample --sample-fps 4.0 --scene-threshold 10.0
 ```
 
-**Zero-OCR fast re-render after editing the audit JSON:**
+**Zero-OCR fast re-render after editing the audit JSON (with local post-render leak check):**
 ```powershell
 python redact_video_pii.py .\lecture_recording.mp4 `
   --segments-json .\lecture_recording_redaction_report.json `
-  --output .\lecture_recording_final.mp4
+  --output .\lecture_recording_final.mp4 `
+  --verify-output
 ```
 
 ### Supported Entities
@@ -275,7 +277,7 @@ Measured locally on an anonymized 1080p60 bilingual portal screen recording:
 ## Outputs & Privacy-Safe Audit Schema
 
 - **`<name>_redacted.mp4`** *(or `--output`)* — Encoded with `h264_nvenc` (`-preset p4 -cq 20`) or `libx264` (`-preset medium -crf 20`; change either with `--cq`), `yuv420p`, `-movflags +faststart`, copied audio (`-c:a copy`), and source container metadata/chapters stripped.
-- **`<name>_redaction_report.json`** *(saved alongside the input video)* — Privacy-safe JSON audit log recording metadata, counts, timestamps, entity types, and bounding boxes. **Raw PII text is never written to the report.**
+- **`<name>_redaction_report.json`** *(saved alongside the input video)* — Privacy-safe JSON audit log recording metadata, counts, timestamps, entity types, and bounding boxes. When `--verify-output` is enabled, it also includes a `post_render_verification` summary (`passed`, `frames_checked`, `total_frames`, `remaining_pii_segments`, `remaining_entity_summary`, `url_only_detections`, `segments`) before exiting with code `2` if residual non-URL PII is detected. **Raw PII text is never written to the report.**
 - **`<name>_redaction_checkpoint.jsonl`** *(saved alongside the output video during execution)* — Incremental per-frame checkpoint enabling automatic `--resume` if interrupted; removed automatically once the final report is written.
 - **`<name>_redaction_trace.jsonl`** *(when `--trace` or `--trace-output` is passed with `--trace-format jsonl` or `both`)* — Privacy-safe local OpenTelemetry JSONL trace recording pipeline stage timings and scrubbed Google ADK spans (raw PII text stripped, basenames only; defaults to `<output_stem>_redaction_trace.jsonl`).
 - **`<name>_redaction_trace.perfetto.json`** *(when `--trace` or `--trace-output` is passed with `--trace-format perfetto` or `both`)* — Chrome Trace Event JSON with 3 named swimlanes (`01 Pipeline Stages`, `02 OCR & Presidio`, `03 Gemma 4 / Google ADK`) ready for drag-and-drop into [`https://ui.perfetto.dev`](https://ui.perfetto.dev) (100% client-side in your browser, zero raw PII; defaults to `<output_stem>_redaction_trace.perfetto.json`).
